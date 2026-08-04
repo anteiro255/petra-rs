@@ -1,10 +1,16 @@
 use std::{error::Error, fmt, time::Duration};
 
+use num_enum::{IntoPrimitive, TryFromPrimitive};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-const GET_REQUEST_TYPE: u8 = 0;
-const PUT_REQUEST_TYPE: u8 = 1;
 const REQUEST_HEADER_SIZE: usize = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+pub enum RequestType {
+    Get,
+    Put,
+}
 
 pub enum Request<'a> {
     Get {
@@ -137,10 +143,8 @@ impl<'a> TryFrom<&'a [u8]> for Request<'a> {
             });
         }
 
-        let request_type = bytes[4];
-        if !matches!(request_type, GET_REQUEST_TYPE | PUT_REQUEST_TYPE) {
-            return Err(RequestParseError::UnknownRequestType(request_type));
-        }
+        let request_type = RequestType::try_from(bytes[4])
+            .map_err(|_| RequestParseError::UnknownRequestType(bytes[4]))?;
 
         let body = &bytes[REQUEST_HEADER_SIZE..];
         let topic_size = read_u32(body, 0)? as usize;
@@ -154,14 +158,14 @@ impl<'a> TryFrom<&'a [u8]> for Request<'a> {
         let topic_name = std::str::from_utf8(topic).map_err(RequestParseError::InvalidTopicName)?;
 
         match request_type {
-            GET_REQUEST_TYPE => {
+            RequestType::Get => {
                 let offset = read_u32(body, topic_end)?;
                 if topic_end.checked_add(4) != Some(body.len()) {
                     return Err(RequestParseError::InvalidBodySize);
                 }
                 Ok(Self::Get { topic_name, offset })
             }
-            PUT_REQUEST_TYPE => {
+            RequestType::Put => {
                 let message_size = read_u32(body, topic_end)? as usize;
                 let message_start = topic_end
                     .checked_add(4)
@@ -181,7 +185,6 @@ impl<'a> TryFrom<&'a [u8]> for Request<'a> {
                     message: &body[message_start..message_end],
                 })
             }
-            request_type => Err(RequestParseError::UnknownRequestType(request_type)),
         }
     }
 }
@@ -191,11 +194,11 @@ impl<'a> TryFrom<&Request<'a>> for Vec<u8> {
 
     fn try_from(request: &Request<'a>) -> Result<Self, Self::Error> {
         let (request_type, topic_name, trailing_size) = match request {
-            Request::Get { topic_name, .. } => (GET_REQUEST_TYPE, *topic_name, 4usize),
+            Request::Get { topic_name, .. } => (RequestType::Get, *topic_name, 4usize),
             Request::Put {
                 topic_name,
                 message,
-            } => (PUT_REQUEST_TYPE, *topic_name, 4usize + message.len()),
+            } => (RequestType::Put, *topic_name, 4usize + message.len()),
         };
         let topic_size = u32::try_from(topic_name.len())
             .map_err(|_| RequestEncodeError::FieldTooLarge("topic name"))?;
@@ -208,7 +211,7 @@ impl<'a> TryFrom<&Request<'a>> for Vec<u8> {
 
         let mut bytes = Vec::with_capacity(REQUEST_HEADER_SIZE + body_size as usize);
         bytes.extend_from_slice(&body_size.to_be_bytes());
-        bytes.push(request_type);
+        bytes.push(request_type.into());
         bytes.extend_from_slice(&topic_size.to_be_bytes());
         bytes.extend_from_slice(topic_name.as_bytes());
 

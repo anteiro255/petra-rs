@@ -1,13 +1,20 @@
-use std::{error::Error, fmt};
+use std::{borrow::Cow, error::Error, fmt};
 
+use num_enum::{IntoPrimitive, TryFromPrimitive};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-const GET_RESPONSE_TYPE: u8 = 0;
-const PUT_RESPONSE_TYPE: u8 = 1;
 const RESPONSE_HEADER_SIZE: usize = 5;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoPrimitive, TryFromPrimitive)]
+#[repr(u8)]
+pub enum ResponseType {
+    Get, // Response to the Get request
+    Put, // Response to the Put request
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum Response<'a> {
-    Get { message: &'a [u8] },
+    Get { message: Cow<'a, [u8]> },
     Put { ok: bool },
 }
 
@@ -78,10 +85,11 @@ impl<'a> TryFrom<&'a [u8]> for Response<'a> {
             });
         }
 
-        let response_type = bytes[4];
+        let response_type = ResponseType::try_from(bytes[4])
+            .map_err(|_| ResponseParseError::UnknownResponseType(bytes[4]))?;
         let body = &bytes[RESPONSE_HEADER_SIZE..];
         match response_type {
-            GET_RESPONSE_TYPE => {
+            ResponseType::Get => {
                 let message_size = read_u32(body, 0)? as usize;
                 let message_start: usize = 4;
                 let message_end = message_start
@@ -95,10 +103,10 @@ impl<'a> TryFrom<&'a [u8]> for Response<'a> {
                     });
                 }
                 Ok(Self::Get {
-                    message: &body[message_start..message_end],
+                    message: Cow::Borrowed(&body[message_start..message_end]),
                 })
             }
-            PUT_RESPONSE_TYPE => {
+            ResponseType::Put => {
                 let value = *body.first().ok_or(ResponseParseError::Truncated)?;
                 if body.len() != 1 {
                     return Err(ResponseParseError::InvalidBodySize);
@@ -110,7 +118,6 @@ impl<'a> TryFrom<&'a [u8]> for Response<'a> {
                 };
                 Ok(Self::Put { ok })
             }
-            response_type => Err(ResponseParseError::UnknownResponseType(response_type)),
         }
     }
 }
@@ -130,21 +137,21 @@ impl<'a> Response<'a> {
 
                 let mut header = [0u8; 9];
                 header[..4].copy_from_slice(&body_size.to_be_bytes());
-                header[4] = GET_RESPONSE_TYPE;
+                header[4] = ResponseType::Get.into();
                 header[5..].copy_from_slice(&message_size.to_be_bytes());
                 writer
                     .write_all(&header)
                     .await
                     .map_err(ResponseWriteError::Io)?;
                 writer
-                    .write_all(message)
+                    .write_all(message.as_ref())
                     .await
                     .map_err(ResponseWriteError::Io)?;
             }
             Self::Put { ok } => {
                 let mut response = [0u8; 6];
                 response[..4].copy_from_slice(&1u32.to_be_bytes());
-                response[4] = PUT_RESPONSE_TYPE;
+                response[4] = ResponseType::Put.into();
                 response[5] = u8::from(*ok);
                 writer
                     .write_all(&response)
@@ -180,7 +187,7 @@ mod tests {
         ];
 
         match Response::try_from(&bytes[..]).unwrap() {
-            Response::Get { message } => assert_eq!(message, [1, 2, 255]),
+            Response::Get { message } => assert_eq!(message.as_ref(), [1, 2, 255]),
             Response::Put { .. } => panic!("expected get response"),
         }
     }

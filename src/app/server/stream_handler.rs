@@ -1,0 +1,131 @@
+use std::{net::SocketAddr, sync::Arc};
+
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
+
+use crate::app::{
+    server::protocol::{Request, Response, ResponseType},
+    storage::Storage,
+};
+
+const REQUEST_HEADER_SIZE: usize = 5;
+const LETTER_HEADER_SIZE: usize = 4;
+
+pub struct Handler {
+    stream: TcpStream,
+    addr: SocketAddr,
+    storage: Arc<Storage>,
+    request_buffer: Vec<u8>,
+    response_buffer: Vec<u8>,
+}
+
+impl Handler {
+    pub fn new(stream: TcpStream, addr: SocketAddr, storage: Arc<Storage>) -> Self {
+        Self {
+            stream,
+            addr,
+            storage,
+            request_buffer: Vec::new(),
+            response_buffer: Vec::new(),
+        }
+    }
+
+    pub async fn handle(mut self) -> std::io::Result<()> {
+        tracing::info!(address = %self.addr, "The server accepted a connection");
+
+        loop {
+            match self.handle_letter().await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(error) => return Err(error),
+            }
+        }
+
+        tracing::info!(address = %self.addr, "The server closed the connection");
+        Ok(())
+    }
+
+    async fn handle_letter(&mut self) -> std::io::Result<()> {
+        let letter_size = self.stream.read_u32().await? as usize;
+        self.request_buffer.clear();
+        self.request_buffer
+            .try_reserve_exact(letter_size)
+            .map_err(|_| invalid_data("request letter is too large"))?;
+        self.request_buffer.resize(letter_size, 0);
+        self.stream.read_exact(&mut self.request_buffer).await?;
+
+        self.response_buffer.clear();
+        self.response_buffer.resize(LETTER_HEADER_SIZE, 0);
+
+        let mut request_offset = 0;
+        while request_offset < self.request_buffer.len() {
+            let remaining = &self.request_buffer[request_offset..];
+            if remaining.len() < REQUEST_HEADER_SIZE {
+                return Err(invalid_data("request letter contains a truncated request"));
+            }
+
+            let body_size = u32::from_be_bytes(remaining[..4].try_into().unwrap()) as usize;
+            let request_size = REQUEST_HEADER_SIZE
+                .checked_add(body_size)
+                .ok_or_else(|| invalid_data("request is too large"))?;
+            let request_end = request_offset
+                .checked_add(request_size)
+                .ok_or_else(|| invalid_data("request offset overflow"))?;
+            if request_end > self.request_buffer.len() {
+                return Err(invalid_data("request letter contains a truncated request"));
+            }
+
+            let request = Request::try_from(&self.request_buffer[request_offset..request_end])
+                .map_err(|error| invalid_data(error.to_string()))?;
+
+            match self.storage.exec_req(&request).map_err(storage_error)? {
+                Response::Get { message } => {
+                    append_get_response(&mut self.response_buffer, message.as_ref())?;
+                }
+                Response::Put { ok } => {
+                    append_put_response(&mut self.response_buffer, ok);
+                }
+            }
+
+            request_offset = request_end;
+        }
+
+        let response_size = self
+            .response_buffer
+            .len()
+            .checked_sub(LETTER_HEADER_SIZE)
+            .and_then(|size| u32::try_from(size).ok())
+            .ok_or_else(|| invalid_data("response letter is too large"))?;
+        self.response_buffer[..LETTER_HEADER_SIZE].copy_from_slice(&response_size.to_be_bytes());
+        self.stream.write_all(&self.response_buffer).await
+    }
+}
+
+fn append_get_response(buffer: &mut Vec<u8>, message: &[u8]) -> std::io::Result<()> {
+    let message_size =
+        u32::try_from(message.len()).map_err(|_| invalid_data("response message is too large"))?;
+    let body_size = 4u32
+        .checked_add(message_size)
+        .ok_or_else(|| invalid_data("response body is too large"))?;
+    buffer.extend_from_slice(&body_size.to_be_bytes());
+    buffer.push(ResponseType::Get.into());
+    buffer.extend_from_slice(&message_size.to_be_bytes());
+    buffer.extend_from_slice(message);
+    Ok(())
+}
+
+fn append_put_response(buffer: &mut Vec<u8>, ok: bool) {
+    buffer.extend_from_slice(&1u32.to_be_bytes());
+    buffer.push(ResponseType::Put.into());
+    buffer.push(u8::from(ok));
+}
+
+fn storage_error(error: crate::app::storage::Error) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Other, error)
+}
+
+fn invalid_data(message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
+}
