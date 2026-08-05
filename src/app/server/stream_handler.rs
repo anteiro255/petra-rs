@@ -6,6 +6,7 @@ use tokio::{
 };
 
 use crate::app::{
+    config::ServerConfig,
     server::protocol::{Request, Response, ResponseType},
     storage::Storage,
 };
@@ -17,16 +18,23 @@ pub struct Handler {
     stream: TcpStream,
     addr: SocketAddr,
     storage: Arc<Storage>,
+    config: ServerConfig,
     request_buffer: Vec<u8>,
     response_buffer: Vec<u8>,
 }
 
 impl Handler {
-    pub fn new(stream: TcpStream, addr: SocketAddr, storage: Arc<Storage>) -> Self {
+    pub fn new(
+        stream: TcpStream,
+        addr: SocketAddr,
+        storage: Arc<Storage>,
+        config: ServerConfig,
+    ) -> Self {
         Self {
             stream,
             addr,
             storage,
+            config,
             request_buffer: Vec::new(),
             response_buffer: Vec::new(),
         }
@@ -48,13 +56,31 @@ impl Handler {
     }
 
     async fn handle_letter(&mut self) -> std::io::Result<()> {
-        let letter_size = self.stream.read_u32().await? as usize;
-        self.request_buffer.clear();
-        self.request_buffer
-            .try_reserve_exact(letter_size)
-            .map_err(|_| invalid_data("request letter is too large"))?;
-        self.request_buffer.resize(letter_size, 0);
-        self.stream.read_exact(&mut self.request_buffer).await?;
+        let mut letter_header = [0u8; LETTER_HEADER_SIZE];
+        match self.config.idle_timeout {
+            Some(timeout) => {
+                tokio::time::timeout(timeout, self.stream.read_exact(&mut letter_header[..1]))
+                    .await
+                    .map_err(|_| timed_out("idle timeout waiting for a letter"))??;
+            }
+            None => {
+                self.stream.read_exact(&mut letter_header[..1]).await?;
+            }
+        }
+
+        tokio::time::timeout(self.config.read_timeout, async {
+            self.stream.read_exact(&mut letter_header[1..]).await?;
+            let letter_size = u32::from_be_bytes(letter_header) as usize;
+
+            self.request_buffer.clear();
+            self.request_buffer
+                .try_reserve_exact(letter_size)
+                .map_err(|_| invalid_data("request letter is too large"))?;
+            self.request_buffer.resize(letter_size, 0);
+            self.stream.read_exact(&mut self.request_buffer).await
+        })
+        .await
+        .map_err(|_| timed_out("read timeout while reading a letter"))??;
 
         self.response_buffer.clear();
         self.response_buffer.resize(LETTER_HEADER_SIZE, 0);
@@ -128,4 +154,8 @@ fn storage_error(error: crate::app::storage::Error) -> std::io::Error {
 
 fn invalid_data(message: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
+}
+
+fn timed_out(message: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, message)
 }

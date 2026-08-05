@@ -4,10 +4,11 @@ use std::{collections::HashMap, sync::RwLock};
 
 pub use message::Message;
 
-use crate::app::server::protocol;
+use crate::app::{config::StorageConfig, server::protocol};
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Storage {
+    config: StorageConfig,
     topics: RwLock<HashMap<String, Vec<Message>>>,
 }
 
@@ -31,8 +32,11 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl Storage {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(config: StorageConfig) -> Self {
+        Self {
+            config,
+            topics: RwLock::new(HashMap::new()),
+        }
     }
 
     pub fn exec_req(
@@ -57,6 +61,10 @@ impl Storage {
                 Ok(protocol::Response::Put { ok: true })
             }
         }
+    }
+
+    pub fn config(&self) -> &StorageConfig {
+        &self.config
     }
 
     pub fn put(&self, topic_name: &str, payload: &[u8]) -> Result<u32, Error> {
@@ -99,9 +107,15 @@ mod tests {
     use super::*;
     use crate::app::server::protocol::Response;
 
+    fn test_config() -> StorageConfig {
+        StorageConfig {
+            path: std::path::PathBuf::from("/tmp/petra-test"),
+        }
+    }
+
     #[test]
     fn puts_messages_with_monotonic_offsets() {
-        let storage = Storage::new();
+        let storage = Storage::new(test_config());
 
         assert_eq!(storage.put("events", b"one"), Ok(0));
         assert_eq!(storage.put("events", b"two"), Ok(1));
@@ -111,7 +125,7 @@ mod tests {
 
     #[test]
     fn offsets_are_independent_per_topic() {
-        let storage = Storage::new();
+        let storage = Storage::new(test_config());
 
         assert_eq!(storage.put("one", b"message"), Ok(0));
         assert_eq!(storage.put("two", b"message"), Ok(0));
@@ -120,7 +134,7 @@ mod tests {
 
     #[test]
     fn exec_req_returns_owned_results() {
-        let storage = Storage::new();
+        let storage = Storage::new(test_config());
         let put = protocol::Request::Put {
             topic_name: "events",
             message: b"hello",
@@ -141,7 +155,7 @@ mod tests {
 
     #[test]
     fn deleting_a_topic_removes_its_messages() {
-        let storage = Storage::new();
+        let storage = Storage::new(test_config());
         storage.put("events", b"message").unwrap();
 
         assert!(storage.delete_topic("events").unwrap());

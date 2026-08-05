@@ -1,10 +1,10 @@
-use petra_rs::app::App;
+use petra_rs::app;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt::init();
-
-    let address = "0.0.0.0:8080".parse()?;
-    App::new(address).run().await?;
+    app::log::init_logger(app::config::LogConfig::from_env());
+    app::App::new(app::config::AppConfig::from_env()?)
+        .run()
+        .await?;
     Ok(())
 }
