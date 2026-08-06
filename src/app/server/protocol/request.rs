@@ -1,7 +1,8 @@
-use std::{error::Error, fmt, time::Duration};
-
 use num_enum::{IntoPrimitive, TryFromPrimitive};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
+
+pub mod error;
 
 const REQUEST_HEADER_SIZE: usize = 5;
 
@@ -23,75 +24,19 @@ pub enum Request<'a> {
     },
 }
 
-#[derive(Debug)]
-pub enum RequestParseError {
-    Truncated,
-    InvalidBodySize,
-    UnknownRequestType(u8),
-    InvalidTopicName(std::str::Utf8Error),
-    Io(std::io::Error),
-    DeadlineExceeded,
-}
-
-impl fmt::Display for RequestParseError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Truncated => write!(formatter, "request is truncated"),
-            Self::InvalidBodySize => write!(formatter, "request body size is invalid"),
-            Self::UnknownRequestType(request_type) => {
-                write!(formatter, "unknown request type: {request_type}")
-            }
-            Self::InvalidTopicName(error) => write!(formatter, "invalid topic name: {error}"),
-            Self::Io(error) => write!(formatter, "failed to read request: {error}"),
-            Self::DeadlineExceeded => write!(formatter, "request deadline exceeded"),
-        }
-    }
-}
-
-impl Error for RequestParseError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Io(error) => Some(error),
-            Self::InvalidTopicName(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<std::io::Error> for RequestParseError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum RequestEncodeError {
-    FieldTooLarge(&'static str),
-}
-
-impl fmt::Display for RequestEncodeError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::FieldTooLarge(field) => write!(formatter, "{field} is too large"),
-        }
-    }
-}
-
-impl Error for RequestEncodeError {}
-
 impl<'a> Request<'a> {
     pub async fn read_from<R>(
         stream: &mut R,
         deadline: Duration,
         buffer: &'a mut Vec<u8>,
-    ) -> Result<Self, RequestParseError>
+    ) -> Result<Self, error::RequestParseError>
     where
         R: AsyncRead + Unpin,
     {
         buffer.clear();
         buffer
             .try_reserve_exact(4)
-            .map_err(|_| RequestParseError::InvalidBodySize)?;
+            .map_err(|_| error::RequestParseError::InvalidBodySize)?;
         buffer.resize(4, 0);
 
         // The header deliberately has no deadline: an idle keep-alive connection
@@ -103,20 +48,20 @@ impl<'a> Request<'a> {
         let body_size = u32::from_be_bytes(buffer[..4].try_into().unwrap()) as usize;
         let request_size = REQUEST_HEADER_SIZE
             .checked_add(body_size)
-            .ok_or(RequestParseError::InvalidBodySize)?;
+            .ok_or(error::RequestParseError::InvalidBodySize)?;
 
         let body_and_type_size = body_size
             .checked_add(1)
-            .ok_or(RequestParseError::InvalidBodySize)?;
+            .ok_or(error::RequestParseError::InvalidBodySize)?;
         buffer
             .try_reserve_exact(body_and_type_size)
-            .map_err(|_| RequestParseError::InvalidBodySize)?;
+            .map_err(|_| error::RequestParseError::InvalidBodySize)?;
         buffer.resize(request_size, 0);
 
         // Read the rest with a reading timeout.
         tokio::time::timeout(deadline, stream.read_exact(&mut buffer[4..]))
             .await
-            .map_err(|_| RequestParseError::DeadlineExceeded)?
+            .map_err(|_| error::RequestParseError::DeadlineExceeded)?
             .map_err(map_read_error)?;
 
         Self::try_from(buffer.as_slice())
@@ -124,44 +69,45 @@ impl<'a> Request<'a> {
 }
 
 impl<'a> TryFrom<&'a [u8]> for Request<'a> {
-    type Error = RequestParseError;
+    type Error = error::RequestParseError;
 
     fn try_from(bytes: &'a [u8]) -> Result<Self, Self::Error> {
         if bytes.len() < REQUEST_HEADER_SIZE {
-            return Err(RequestParseError::Truncated);
+            return Err(error::RequestParseError::Truncated);
         }
 
         let body_size = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
         let expected_size = REQUEST_HEADER_SIZE
             .checked_add(body_size)
-            .ok_or(RequestParseError::InvalidBodySize)?;
+            .ok_or(error::RequestParseError::InvalidBodySize)?;
         if bytes.len() != expected_size {
             return Err(if bytes.len() < expected_size {
-                RequestParseError::Truncated
+                error::RequestParseError::Truncated
             } else {
-                RequestParseError::InvalidBodySize
+                error::RequestParseError::InvalidBodySize
             });
         }
 
         let request_type = RequestType::try_from(bytes[4])
-            .map_err(|_| RequestParseError::UnknownRequestType(bytes[4]))?;
+            .map_err(|_| error::RequestParseError::UnknownRequestType(bytes[4]))?;
 
         let body = &bytes[REQUEST_HEADER_SIZE..];
         let topic_size = read_u32(body, 0)? as usize;
         let topic_start: usize = 4;
         let topic_end = topic_start
             .checked_add(topic_size)
-            .ok_or(RequestParseError::InvalidBodySize)?;
+            .ok_or(error::RequestParseError::InvalidBodySize)?;
         let topic = body
             .get(topic_start..topic_end)
-            .ok_or(RequestParseError::Truncated)?;
-        let topic_name = std::str::from_utf8(topic).map_err(RequestParseError::InvalidTopicName)?;
+            .ok_or(error::RequestParseError::Truncated)?;
+        let topic_name =
+            std::str::from_utf8(topic).map_err(error::RequestParseError::InvalidTopicName)?;
 
         match request_type {
             RequestType::Get => {
                 let offset = read_u32(body, topic_end)?;
                 if topic_end.checked_add(4) != Some(body.len()) {
-                    return Err(RequestParseError::InvalidBodySize);
+                    return Err(error::RequestParseError::InvalidBodySize);
                 }
                 Ok(Self::Get { topic_name, offset })
             }
@@ -169,15 +115,15 @@ impl<'a> TryFrom<&'a [u8]> for Request<'a> {
                 let message_size = read_u32(body, topic_end)? as usize;
                 let message_start = topic_end
                     .checked_add(4)
-                    .ok_or(RequestParseError::InvalidBodySize)?;
+                    .ok_or(error::RequestParseError::InvalidBodySize)?;
                 let message_end = message_start
                     .checked_add(message_size)
-                    .ok_or(RequestParseError::InvalidBodySize)?;
+                    .ok_or(error::RequestParseError::InvalidBodySize)?;
                 if message_end != body.len() {
                     return Err(if message_end > body.len() {
-                        RequestParseError::Truncated
+                        error::RequestParseError::Truncated
                     } else {
-                        RequestParseError::InvalidBodySize
+                        error::RequestParseError::InvalidBodySize
                     });
                 }
                 Ok(Self::Put {
@@ -190,7 +136,7 @@ impl<'a> TryFrom<&'a [u8]> for Request<'a> {
 }
 
 impl<'a> TryFrom<&Request<'a>> for Vec<u8> {
-    type Error = RequestEncodeError;
+    type Error = error::RequestEncodeError;
 
     fn try_from(request: &Request<'a>) -> Result<Self, Self::Error> {
         let (request_type, topic_name, trailing_size) = match request {
@@ -201,13 +147,13 @@ impl<'a> TryFrom<&Request<'a>> for Vec<u8> {
             } => (RequestType::Put, *topic_name, 4usize + message.len()),
         };
         let topic_size = u32::try_from(topic_name.len())
-            .map_err(|_| RequestEncodeError::FieldTooLarge("topic name"))?;
+            .map_err(|_| error::RequestEncodeError::FieldTooLarge("topic name"))?;
         let body_size = 4usize
             .checked_add(topic_name.len())
             .and_then(|size| size.checked_add(trailing_size))
-            .ok_or(RequestEncodeError::FieldTooLarge("request body"))?;
+            .ok_or(error::RequestEncodeError::FieldTooLarge("request body"))?;
         let body_size = u32::try_from(body_size)
-            .map_err(|_| RequestEncodeError::FieldTooLarge("request body"))?;
+            .map_err(|_| error::RequestEncodeError::FieldTooLarge("request body"))?;
 
         let mut bytes = Vec::with_capacity(REQUEST_HEADER_SIZE + body_size as usize);
         bytes.extend_from_slice(&body_size.to_be_bytes());
@@ -219,7 +165,7 @@ impl<'a> TryFrom<&Request<'a>> for Vec<u8> {
             Request::Get { offset, .. } => bytes.extend_from_slice(&offset.to_be_bytes()),
             Request::Put { message, .. } => {
                 let message_size = u32::try_from(message.len())
-                    .map_err(|_| RequestEncodeError::FieldTooLarge("message"))?;
+                    .map_err(|_| error::RequestEncodeError::FieldTooLarge("message"))?;
                 bytes.extend_from_slice(&message_size.to_be_bytes());
                 bytes.extend_from_slice(message);
             }
@@ -229,18 +175,18 @@ impl<'a> TryFrom<&Request<'a>> for Vec<u8> {
     }
 }
 
-fn map_read_error(error: std::io::Error) -> RequestParseError {
+fn map_read_error(error: std::io::Error) -> error::RequestParseError {
     if error.kind() == std::io::ErrorKind::UnexpectedEof {
-        RequestParseError::Truncated
+        error::RequestParseError::Truncated
     } else {
-        RequestParseError::Io(error)
+        error::RequestParseError::Io(error)
     }
 }
 
-fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, RequestParseError> {
+fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, error::RequestParseError> {
     let value = bytes
         .get(offset..offset + 4)
-        .ok_or(RequestParseError::Truncated)?;
+        .ok_or(error::RequestParseError::Truncated)?;
     Ok(u32::from_be_bytes(value.try_into().unwrap()))
 }
 
@@ -296,7 +242,7 @@ mod tests {
     fn rejects_unknown_request_type() {
         assert!(matches!(
             Request::try_from(&[0, 0, 0, 0, 2][..]),
-            Err(RequestParseError::UnknownRequestType(2))
+            Err(error::RequestParseError::UnknownRequestType(2))
         ));
     }
 }

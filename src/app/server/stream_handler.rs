@@ -106,13 +106,15 @@ impl Handler {
             let request = Request::try_from(&self.request_buffer[request_offset..request_end])
                 .map_err(|error| invalid_data(error.to_string()))?;
 
-            match self.storage.exec_req(&request).map_err(storage_error)? {
-                Response::Get { message } => {
+            match self.storage.exec_req(&request) {
+                Response::Get(Ok(message)) => {
                     append_get_response(&mut self.response_buffer, message.as_ref())?;
                 }
-                Response::Put { ok } => {
-                    append_put_response(&mut self.response_buffer, ok);
+                Response::Get(Err(error)) => return Err(storage_error(error)),
+                Response::Put(Ok(())) => {
+                    append_put_response(&mut self.response_buffer, true);
                 }
+                Response::Put(Err(error)) => return Err(storage_error(error)),
             }
 
             request_offset = request_end;
@@ -148,7 +150,7 @@ fn append_put_response(buffer: &mut Vec<u8>, ok: bool) {
     buffer.push(u8::from(ok));
 }
 
-fn storage_error(error: crate::app::storage::Error) -> std::io::Error {
+fn storage_error(error: impl std::error::Error + Send + Sync + 'static) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Other, error)
 }
 
