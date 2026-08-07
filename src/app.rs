@@ -14,14 +14,14 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(config: AppConfig) -> Self {
-        let storage = Arc::new(storage::Storage::new(config.storage.clone()));
+    pub async fn new(config: AppConfig) -> Result<Self, storage::error::InitError> {
+        let storage = Arc::new(storage::Storage::new(config.storage.clone()).await?);
         let server = server::Server::new(config.server.clone(), Arc::clone(&storage));
-        Self {
+        Ok(Self {
             config,
             server,
             storage,
-        }
+        })
     }
 
     pub async fn run(self) -> std::io::Result<()> {

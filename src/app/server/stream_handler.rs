@@ -106,7 +106,7 @@ impl Handler {
             let request = Request::try_from(&self.request_buffer[request_offset..request_end])
                 .map_err(|error| invalid_data(error.to_string()))?;
 
-            match self.storage.exec_req(&request) {
+            match self.storage.exec_req(&request).await {
                 Response::Get(Ok(message)) => {
                     append_get_response(&mut self.response_buffer, message.as_ref())?;
                 }

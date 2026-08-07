@@ -16,7 +16,7 @@ pub enum ResponseType {
     Put,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Response<'a> {
     Get(Result<Cow<'a, [u8]>, GetError>),
     Put(Result<(), PutError>),
