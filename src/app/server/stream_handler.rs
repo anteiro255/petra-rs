@@ -8,7 +8,7 @@ use tokio::{
 use crate::app::{
     config::ServerConfig,
     server::protocol::{Request, Response, ResponseType},
-    storage::Storage,
+    storage::{Storage, TopicMetadata},
 };
 
 const REQUEST_HEADER_SIZE: usize = 5;
@@ -115,6 +115,26 @@ impl Handler {
                     append_put_response(&mut self.response_buffer, true);
                 }
                 Response::Put(Err(error)) => return Err(storage_error(error)),
+                Response::CreateTopic(Ok(())) => {
+                    append_bool_response(
+                        &mut self.response_buffer,
+                        ResponseType::CreateTopic,
+                        true,
+                    );
+                }
+                Response::CreateTopic(Err(error)) => return Err(storage_error(error)),
+                Response::GetTopicMeta(Ok(meta)) => {
+                    append_get_topic_meta_response(&mut self.response_buffer, &meta)?;
+                }
+                Response::GetTopicMeta(Err(error)) => return Err(storage_error(error)),
+                Response::DeleteTopic(Ok(())) => {
+                    append_bool_response(
+                        &mut self.response_buffer,
+                        ResponseType::DeleteTopic,
+                        true,
+                    );
+                }
+                Response::DeleteTopic(Err(error)) => return Err(storage_error(error)),
             }
 
             request_offset = request_end;
@@ -145,9 +165,33 @@ fn append_get_response(buffer: &mut Vec<u8>, message: &[u8]) -> std::io::Result<
 }
 
 fn append_put_response(buffer: &mut Vec<u8>, ok: bool) {
+    append_bool_response(buffer, ResponseType::Put, ok);
+}
+
+fn append_bool_response(buffer: &mut Vec<u8>, response_type: ResponseType, ok: bool) {
     buffer.extend_from_slice(&1u32.to_be_bytes());
-    buffer.push(ResponseType::Put.into());
+    buffer.push(response_type.into());
     buffer.push(u8::from(ok));
+}
+
+fn append_get_topic_meta_response(
+    buffer: &mut Vec<u8>,
+    meta: &TopicMetadata,
+) -> std::io::Result<()> {
+    let topic_name_size = u32::try_from(meta.topic_name.len())
+        .map_err(|_| invalid_data("response topic name is too large"))?;
+    let body_size = 4u32
+        .checked_add(topic_name_size)
+        .and_then(|size| size.checked_add(12))
+        .ok_or_else(|| invalid_data("response body is too large"))?;
+    buffer.extend_from_slice(&body_size.to_be_bytes());
+    buffer.push(ResponseType::GetTopicMeta.into());
+    buffer.extend_from_slice(&topic_name_size.to_be_bytes());
+    buffer.extend_from_slice(meta.topic_name.as_bytes());
+    buffer.extend_from_slice(&meta.segment_max_size.to_be_bytes());
+    buffer.extend_from_slice(&meta.max_size.to_be_bytes());
+    buffer.extend_from_slice(&meta.retention_message_time.to_be_bytes());
+    Ok(())
 }
 
 fn storage_error(error: impl std::error::Error + Send + Sync + 'static) -> std::io::Error {

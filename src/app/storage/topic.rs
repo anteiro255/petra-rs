@@ -2,7 +2,10 @@ use super::{
     error,
     segment::{self, Segment},
 };
-use std::{path::PathBuf, time::SystemTime};
+use std::{
+    path::PathBuf,
+    time::{Duration, SystemTime},
+};
 use tokio::{
     fs,
     io::{AsyncSeekExt, AsyncWriteExt},
@@ -16,12 +19,93 @@ pub struct Topic {
     pub segments: Vec<Segment>,
     /// The topic offset that the next appended message will receive.
     pub next_offset: u32,
+    pub metadata: TopicMetadata,
+}
+
+/// Metadata describing a topic's configuration.
+///
+/// Stored as a binary file named `<topic_name>` under `topics_meta/` and
+/// returned by the `GetTopicMeta` request. The on-disk / wire layout is:
+/// `u32 topic_name_size`, `topic_name`, `u32 segment_max_size`, `u32 max_size`,
+/// `u32 retention_message_time`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicMetadata {
+    pub topic_name: String,
+    /// Max size of a segment in bytes.
+    pub segment_max_size: u32,
+    /// Max size of the topic in bytes.
+    pub max_size: u32,
+    /// Retention time of messages in seconds.
+    pub retention_message_time: u32,
+}
+
+impl TopicMetadata {
+    /// Serializes the metadata into the on-disk / wire format.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, std::io::Error> {
+        let topic_name_size = u32::try_from(self.topic_name.len())
+            .map_err(|_| std::io::Error::other("topic name is too long"))?;
+        let mut bytes = Vec::with_capacity(4 + self.topic_name.len() + 12);
+        bytes.extend_from_slice(&topic_name_size.to_be_bytes());
+        bytes.extend_from_slice(self.topic_name.as_bytes());
+        bytes.extend_from_slice(&self.segment_max_size.to_be_bytes());
+        bytes.extend_from_slice(&self.max_size.to_be_bytes());
+        bytes.extend_from_slice(&self.retention_message_time.to_be_bytes());
+        Ok(bytes)
+    }
+
+    /// Parses metadata from the on-disk / wire format.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, std::io::Error> {
+        if bytes.len() < 4 {
+            return Err(std::io::Error::other("topic metadata is truncated"));
+        }
+        let topic_name_size = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let topic_name_start: usize = 4;
+        let topic_name_end = topic_name_start
+            .checked_add(topic_name_size)
+            .ok_or_else(|| std::io::Error::other("topic metadata size overflow"))?;
+        let topic_name_bytes = bytes
+            .get(topic_name_start..topic_name_end)
+            .ok_or_else(|| std::io::Error::other("topic metadata is truncated"))?;
+        let topic_name = std::str::from_utf8(topic_name_bytes)
+            .map_err(|_| std::io::Error::other("topic name is not valid UTF-8"))?
+            .to_owned();
+        let mut offset = topic_name_end;
+        let read_u32 = |offset: &mut usize| -> Result<u32, std::io::Error> {
+            let value = bytes
+                .get(*offset..*offset + 4)
+                .ok_or_else(|| std::io::Error::other("topic metadata is truncated"))?;
+            *offset += 4;
+            Ok(u32::from_be_bytes(value.try_into().unwrap()))
+        };
+        let segment_max_size = read_u32(&mut offset)?;
+        let max_size = read_u32(&mut offset)?;
+        let retention_message_time = read_u32(&mut offset)?;
+        if offset != bytes.len() {
+            return Err(std::io::Error::other("topic metadata has trailing bytes"));
+        }
+        Ok(Self {
+            topic_name,
+            segment_max_size,
+            max_size,
+            retention_message_time,
+        })
+    }
 }
 
 impl Topic {
-    /// Reopens a topic from disk, restoring its segments and the next offset.
-    pub async fn open(directory: PathBuf, name: String) -> Result<Self, error::InitError> {
-        let segments = segment::load_from_fs(directory.clone(), name).await?;
+    /// Reopens a topic from disk, restoring its segments, the next offset, and
+    /// its metadata (read from the `topics_meta/` file). The topic name is
+    /// derived from the data directory's file name.
+    pub async fn open(
+        directory: PathBuf,
+        metadata_path: PathBuf,
+    ) -> Result<Self, error::InitError> {
+        let name = directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| error::InitError::CorruptTopic(directory.display().to_string()))?
+            .to_owned();
+        let segments = segment::load_from_fs(directory.clone(), name.clone()).await?;
         // The next offset is one past the last message of the newest segment:
         // base offset of the last segment plus the number of messages in it.
         let next_offset = segments
@@ -32,11 +116,22 @@ impl Topic {
                     .saturating_add(segment.entry_count as u32)
             })
             .unwrap_or(0);
+        let metadata_bytes = fs::read(&metadata_path)
+            .await
+            .map_err(error::InitError::Io)?;
+        let metadata = TopicMetadata::from_bytes(&metadata_bytes)
+            .map_err(|_| error::InitError::CorruptTopic(name))?;
         Ok(Self {
             directory,
             segments,
             next_offset,
+            metadata,
         })
+    }
+
+    /// The topic's retention time as a `Duration`.
+    fn retention(&self) -> Duration {
+        Duration::from_secs(self.metadata.retention_message_time as u64)
     }
 
     /// Appends a message to the topic, creating a new segment and deleting old
@@ -47,8 +142,13 @@ impl Topic {
         // the current segment has expired, or when the current segment has grown
         // to the maximum segment size.
         if self.segments.is_empty()
-            || self.segments.last().unwrap().is_first_expired(now)
-            || self.segments.last().unwrap().size + payload.len() as u64 > segment::MAX_SEGMENT_SIZE
+            || self
+                .segments
+                .last()
+                .unwrap()
+                .is_first_expired(now, self.retention())
+            || self.segments.last().unwrap().size + payload.len() as u64
+                > self.metadata.segment_max_size as u64
         {
             self.segments.push(
                 segment::create(&self.directory, self.next_offset, now)
@@ -129,8 +229,9 @@ impl Topic {
     /// is never deleted (hence the `len() > 1` guard).
     async fn delete_old(&mut self) -> Result<(), std::io::Error> {
         while self.segments.len() > 1
-            && (self.segments[0].is_last_expired(SystemTime::now())
-                || self.segments.iter().map(|s| s.size).sum::<u64>() >= segment::MAX_TOPIC_SIZE)
+            && (self.segments[0].is_last_expired(SystemTime::now(), self.retention())
+                || self.segments.iter().map(|s| s.size).sum::<u64>()
+                    >= self.metadata.max_size as u64)
         {
             let old = self.segments.remove(0);
             let stem = old.base_offset.to_string();

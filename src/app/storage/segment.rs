@@ -27,13 +27,6 @@ use tokio::{
 // The numeric stem `<number>` is the base offset of the segment: the topic offset
 // of its first message.
 
-// Topic-wide limits. Individual topics are not configurable yet, so these are
-// shared constants for every topic.
-pub const MAX_TOPIC_SIZE: u64 = 1 << 30;
-// A new segment is started once the current one reaches half the topic size.
-pub const MAX_SEGMENT_SIZE: u64 = MAX_TOPIC_SIZE / 2;
-// A message is considered expired once it has lived this long.
-pub const MESSAGE_EXPIRATION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 // Each index entry is a single u64 byte offset.
 pub const INDEX_ENTRY_SIZE: usize = 8;
 // Each one of 2 timestamp entries is a UNIX timestamp represented by u64
@@ -132,14 +125,16 @@ impl Segment {
         Ok(())
     }
 
-    /// Whether the first message in the segment is expired.
-    pub fn is_first_expired(&self, now: SystemTime) -> bool {
-        now.duration_since(self.created_at).unwrap_or_default() >= MESSAGE_EXPIRATION
+    /// Whether the first message in the segment is expired given the topic's
+    /// retention time.
+    pub fn is_first_expired(&self, now: SystemTime, retention: Duration) -> bool {
+        now.duration_since(self.created_at).unwrap_or_default() >= retention
     }
 
-    /// Whether the last message in the segment is expired.
-    pub fn is_last_expired(&self, now: SystemTime) -> bool {
-        now.duration_since(self.updated_at).unwrap_or_default() >= MESSAGE_EXPIRATION
+    /// Whether the last message in the segment is expired given the topic's
+    /// retention time.
+    pub fn is_last_expired(&self, now: SystemTime, retention: Duration) -> bool {
+        now.duration_since(self.updated_at).unwrap_or_default() >= retention
     }
 }
 
@@ -148,10 +143,7 @@ impl Segment {
 /// Segments are discovered by scanning for `*.log` files (each segment has one),
 /// sorted by their numeric stem so they appear in offset order. Each segment is
 /// then opened and its index and timestamps are read back.
-pub async fn load_from_fs(
-    directory: PathBuf,
-    name: String,
-) -> Result<Vec<Segment>, InitError> {
+pub async fn load_from_fs(directory: PathBuf, name: String) -> Result<Vec<Segment>, InitError> {
     // Collect the numeric stems of every segment by looking for `.log` files.
     let mut bases = Vec::new();
     let mut entries = fs::read_dir(&directory).await.map_err(InitError::Io)?;

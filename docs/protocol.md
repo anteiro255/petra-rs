@@ -10,10 +10,10 @@ All multi-byte integer fields use big-endian byte order.
 
 All the requests and responses are sent via letters. A letter consists of:
 
-| Type                     |          Size |   Field   | Description                               |
-| :----------------------- | ------------: | :-------: | ----------------------------------------- |
+| Type                     |          Size | Field     | Description                               |
+| :----------------------- | ------------: | :-------- | :---------------------------------------- |
 | `u32`                    |           `1` | body_size | size of all requests/responses            |
-| `[Request]`/`[Response]` | `<body_size>` |   body    | sequence of consistent requests/responses |
+| `[Request]`/`[Response]` | `<body_size>` | body      | sequence of consistent requests/responses |
 
 All the request letters are fulfilled atomically and sent as a bunch
 That is, if we send a letter of 3 requests to a server, the server will send a letter consisting of 3 responses after executing all the 3 requests
@@ -22,41 +22,69 @@ That is, if we send a letter of 3 requests to a server, the server will send a l
 
 A request consists of:
 
-| Type          |          Size |    Field     |
-| :------------ | ------------: | :----------: |
-| `u32`         |           `4` |  body_size   |
-| `RequestType` |           `1` | request_type |
-| `RequestBody` | `<body_size>` |     body     |
+| Type   |          Size | Field        |
+| :----- | ------------: | :----------- |
+| `u32`  |           `4` | body_size    |
+| `u8`   |           `1` | request_type |
+| `[u8]` | `<body_size>` | body         |
 
 ### Request types
 
-`RequestType` values are encoded as one byte:
+`request_type` is encoded as a number(`u8`)
 
-| Request | Value |
-| :------ | ----: |
-| `Get`   |     0 |
-| `Put`   |     1 |
+| Request        | As a raw byte |
+| :------------- | ------------: |
+| `Get`          |             0 |
+| `Put`          |             1 |
+| `CreateTopic`  |             2 |
+| `GetTopicMeta` |             3 |
+| `DeleteTopic`  |             4 |
+| `Ping`         |             5 |
 
 #### `Get`
 
 Get a message from a topic at an offset
 
-| Type     |                Size |      Field      |
-| :------- | ------------------: | :-------------: |
+| Type     |                Size | Field           |
+| :------- | ------------------: | :-------------- |
 | `u32`    |                   4 | topic_name_size |
-| `String` | `<topic_name_size>` |   topic_name    |
-| `u32`    |                 `4` |     offset      |
+| `String` | `<topic_name_size>` | topic_name      |
+| `u32`    |                 `4` | offset          |
 
 #### `Put`
 
 Put a message to a topic
 
-| Type     |                Size |      Field      |
-| :------- | ------------------: | :-------------: |
+| Type     |                Size | Field           |
+| :------- | ------------------: | :-------------- |
 | `u32`    |                   4 | topic_name_size |
-| `String` | `<topic_name_size>` |   topic_name    |
-| `u32`    |                 `4` |  message_size   |
-| `[u8]`   |       `<body_size>` |     message     |
+| `String` | `<topic_name_size>` | topic_name      |
+| `u32`    |                 `4` | message_size    |
+| `[u8]`   |       `<body_size>` | message         |
+
+#### `CreateTopic`
+
+| Type     |                Size | Field                  | Description                                                                                          |
+| :------- | ------------------: | :--------------------- | :--------------------------------------------------------------------------------------------------- |
+| `u32`    |                   4 | topic_name_size        |                                                                                                      |
+| `String` | `<topic_name_size>` | topic_name             |                                                                                                      |
+| `u32`    |                 `4` | segment_max_size       | In bytes. Max size of a segment of the topic, if this size is exceeded a new segment will be created |
+| `u32`    |                 `4` | max_size               | In bytes. Max size of the topic, if this size is exceeded, the last segment will be deleted          |
+| `u32`    |                 `4` | retention_message_time | In seconds                                                                                           |
+
+#### `GetTopicMeta`
+
+| Type     |                Size | Field           |
+| :------- | ------------------: | :-------------- |
+| `u32`    |                   4 | topic_name_size |
+| `String` | `<topic_name_size>` | topic_name      |
+
+#### `DeleteTopic`
+
+| Type     |                Size | Field           |
+| :------- | ------------------: | :-------------- |
+| `u32`    |                   4 | topic_name_size |
+| `String` | `<topic_name_size>` | topic_name      |
 
 #### `Ping`
 
@@ -66,30 +94,38 @@ Ping a server. Request and response have no body
 
 A response consists of:
 
-| Type           |          Size |     Field     |
-| :------------- | ------------: | :-----------: |
-| `u32`          |           `4` |   body_size   |
-| `ResponseType` |           `1` | response_type |
-| `ResponseBody` | `<body_size>` |     body      |
+| Type   |          Size | Field         |
+| :----- | ------------: | :------------ |
+| `u32`  |           `4` | body_size     |
+| `u8`   |           `1` | response_type |
+| `[u8]` | `<body_size>` | body          |
 
 ### Response types
 
-`ResponseType` values are encoded as one byte:
+`response_type` is encoded as a number(`u8`)
 
-| Response | Value |
-| :------- | ----: |
-| `Get`    |     0 |
-| `Put`    |     1 |
+| Response to the Request of | As a raw byte | Does have a body |
+| :------------------------- | ------------: | :--------------: |
+| `Get`                      |             0 |       yes        |
+| `Put`                      |             1 |        no        |
+| `CreateTopic`              |             2 |        no        |
+| `GetTopicMeta`             |             3 |       yes        |
+| `DeleteTopic`              |             4 |        no        |
+| `Ping`                     |             5 |        no        |
 
-#### response to the `Get` request:
+#### The Response body to the `Get` Request
 
-| Type   |             Size |    Field     |
-| :----- | ---------------: | :----------: |
+| Type   |             Size | Field        |
+| :----- | ---------------: | :----------- |
 | `u32`  |              `4` | message_size |
-| `[u8]` | `<message_size>` |   message    |
+| `[u8]` | `<message_size>` | message      |
 
-#### response to the `Put` request:
+#### The Response body to the `GetTopicMeta` Request
 
-| Type   | Size | Field | Description                  |
-| :----- | ---: | :---: | :--------------------------- |
-| `bool` |  `1` |  ok   | was the operation successful |
+| Type     |                Size | Field                  | Description                                                                                          |
+| :------- | ------------------: | :--------------------- | :--------------------------------------------------------------------------------------------------- |
+| `u32`    |                   4 | topic_name_size        |                                                                                                      |
+| `String` | `<topic_name_size>` | topic_name             |                                                                                                      |
+| `u32`    |                 `4` | segment_max_size       | In bytes. Max size of a segment of the topic, if this size is exceeded a new segment will be created |
+| `u32`    |                 `4` | max_size               | In bytes. Max size of the topic, if this size is exceeded, the last segment will be deleted          |
+| `u32`    |                 `4` | retention_message_time | In seconds                                                                                           |

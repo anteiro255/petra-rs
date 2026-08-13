@@ -7,10 +7,12 @@ use tokio::{
 
 pub mod error;
 mod segment;
-mod topic;
+pub mod topic;
+
+pub use topic::TopicMetadata;
 
 const DATA_DIRECTORY: &str = "data";
-const TOPICS_METADATA_DIRECTORY: &str = "topics_meta";
+const METADATA_DIRECTORY: &str = "metadata";
 
 /// The broker's on-disk store.
 ///
@@ -30,7 +32,8 @@ impl Storage {
         fs::create_dir_all(&data)
             .await
             .map_err(error::InitError::Io)?;
-        fs::create_dir_all(config.path.join(TOPICS_METADATA_DIRECTORY))
+        let metadata_directory = config.path.join(METADATA_DIRECTORY);
+        fs::create_dir_all(&metadata_directory)
             .await
             .map_err(error::InitError::Io)?;
         let storage = Self {
@@ -46,13 +49,14 @@ impl Storage {
                 .map_err(error::InitError::Io)?
                 .is_dir()
             {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let topic = topic::Topic::open(entry.path(), name.clone()).await?;
+                let topic_name = entry.file_name().to_string_lossy().into_owned();
+                let topic_metadata_path = metadata_directory.join(&topic_name);
+                let topic = topic::Topic::open(entry.path(), topic_metadata_path).await?;
                 storage
                     .topics
                     .write()
                     .await
-                    .insert(name, Arc::new(Mutex::new(topic)));
+                    .insert(topic_name, Arc::new(Mutex::new(topic)));
             }
         }
         Ok(storage)
@@ -74,16 +78,41 @@ impl Storage {
                 topic_name,
                 message,
             } => protocol::Response::Put(self.put(topic_name, message).await),
+            protocol::Request::CreateTopic {
+                topic_name,
+                segment_max_size,
+                max_size,
+                retention_message_time,
+            } => protocol::Response::CreateTopic(
+                self.create_topic(
+                    topic_name,
+                    *segment_max_size,
+                    *max_size,
+                    *retention_message_time,
+                )
+                .await,
+            ),
+            protocol::Request::GetTopicMeta { topic_name } => protocol::Response::GetTopicMeta(
+                self.get_topic_meta(topic_name)
+                    .await
+                    .map(|meta| meta.unwrap_or_else(empty_topic_meta)),
+            ),
+            protocol::Request::DeleteTopic { topic_name } => {
+                protocol::Response::DeleteTopic(self.delete_topic(topic_name).await)
+            }
         }
     }
 
-    /// Appends a message to a topic, creating the topic on first use.
+    /// Appends a message to a topic. If the topic does not exist, this is a
+    /// no-op: topics are only created through `create_topic`.
     pub async fn put(&self, topic_name: &str, payload: &[u8]) -> Result<(), error::PutError> {
-        validate_topic_name(topic_name)?;
-        let topic = self
-            .topic(topic_name)
-            .await
-            .map_err(|_| error::PutError::Io(std::io::Error::other("topic creation failed")))?;
+        if !is_valid_topic_name(topic_name) {
+            return Err(error::PutError::InvalidTopicName);
+        }
+        let topic = match self.topics.read().await.get(topic_name).cloned() {
+            Some(topic) => topic,
+            None => return Ok(()),
+        };
         topic.lock().await.append(payload).await
     }
 
@@ -112,25 +141,25 @@ impl Storage {
         };
         // Position of the message within the segment: its topic offset minus the
         // segment's base offset gives the index into the index file.
-        let entry_index = offset - segment.base_offset;
-        if entry_index as usize >= segment.entry_count {
+        let index_in_entry = offset - segment.base_offset;
+        if index_in_entry as usize >= segment.entry_count {
             return Ok(None);
         }
-        // The message starts where the index says it does.
+        // Find the offset of the message via the segment index(data structure) by index(serial number) of the message
         let position = u64::from_be_bytes(
-            segment.index.as_ref().unwrap()[entry_index as usize * segment::INDEX_ENTRY_SIZE
-                ..(entry_index as usize + 1) * segment::INDEX_ENTRY_SIZE]
+            segment.index.as_ref().unwrap()[index_in_entry as usize * segment::INDEX_ENTRY_SIZE
+                ..(index_in_entry as usize + 1) * segment::INDEX_ENTRY_SIZE]
                 .try_into()
                 .unwrap(),
         );
         // The message ends where the next message starts; the last message ends
         // at the end of the log. This is how messages are delimited without any
         // separators or length prefixes in the log.
-        let end = if entry_index as usize + 1 < segment.entry_count {
+        let end = if index_in_entry as usize + 1 < segment.entry_count {
             u64::from_be_bytes(
-                segment.index.as_ref().unwrap()[(entry_index as usize + 1)
+                segment.index.as_ref().unwrap()[(index_in_entry as usize + 1)
                     * segment::INDEX_ENTRY_SIZE
-                    ..(entry_index as usize + 2) * segment::INDEX_ENTRY_SIZE]
+                    ..(index_in_entry as usize + 2) * segment::INDEX_ENTRY_SIZE]
                     .try_into()
                     .unwrap(),
             )
@@ -152,39 +181,127 @@ impl Storage {
         Ok(Some(message))
     }
 
-    /// Returns the topic with the given name, creating it (and its directory) if
-    /// it does not exist yet.
+    /// Creates a new topic with the given configuration.
     ///
-    /// The read lock is taken first as the common case; if the topic is missing
-    /// the write lock is acquired to create it. The existence is re-checked under
-    /// the write lock to avoid racing two concurrent creations.
-    async fn topic(&self, name: &str) -> Result<Arc<Mutex<topic::Topic>>, std::io::Error> {
-        if let Some(topic) = self.topics.read().await.get(name).cloned() {
-            return Ok(topic);
+    /// The topic's data directory is created under `data/` and its metadata is
+    /// persisted as a file named `<topic_name>` under `topics_meta/`. Creating an
+    /// already-existing topic is an error.
+    pub async fn create_topic(
+        &self,
+        topic_name: &str,
+        segment_max_size: u32,
+        max_size: u32,
+        retention_message_time: u32,
+    ) -> Result<(), error::CreateTopicError> {
+        if !is_valid_topic_name(topic_name) {
+            return Err(error::CreateTopicError::InvalidTopicName);
         }
         let mut topics = self.topics.write().await;
-        if let Some(topic) = topics.get(name).cloned() {
-            return Ok(topic);
+        if topics.contains_key(topic_name) {
+            return Err(error::CreateTopicError::TopicAlreadyExists);
         }
-        let directory = self.config.path.join(DATA_DIRECTORY).join(name);
-        fs::create_dir_all(&directory).await?;
+        let data_directory = self.config.path.join(DATA_DIRECTORY).join(topic_name);
+        fs::create_dir_all(&data_directory)
+            .await
+            .map_err(error::CreateTopicError::Io)?;
+        let metadata = topic::TopicMetadata {
+            topic_name: topic_name.to_owned(),
+            segment_max_size,
+            max_size,
+            retention_message_time,
+        };
         let topic = Arc::new(Mutex::new(topic::Topic {
-            directory,
+            directory: data_directory,
             segments: Vec::new(),
             next_offset: 0,
+            metadata: metadata.clone(),
         }));
-        topics.insert(name.to_owned(), Arc::clone(&topic));
-        Ok(topic)
+        topics.insert(topic_name.to_owned(), Arc::clone(&topic));
+        self.write_topic_meta(&metadata)
+            .await
+            .map_err(error::CreateTopicError::Io)
+    }
+
+    /// Returns the metadata of the topic with the given name, or `None` if the
+    /// topic does not exist.
+    pub async fn get_topic_meta(
+        &self,
+        topic_name: &str,
+    ) -> Result<Option<topic::TopicMetadata>, error::GetTopicMetaError> {
+        let path = self.config.path.join(METADATA_DIRECTORY).join(topic_name);
+        let bytes = match fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error::GetTopicMetaError::Io(error)),
+        };
+        topic::TopicMetadata::from_bytes(&bytes)
+            .map(Some)
+            .map_err(|_| error::GetTopicMetaError::CorruptMetadata(topic_name.to_owned()))
+    }
+
+    /// Deletes the topic with the given name, removing its data directory and
+    /// its metadata file. If the topic does not exist, this is a no-op.
+    pub async fn delete_topic(&self, topic_name: &str) -> Result<(), error::DeleteTopicError> {
+        let mut topics = self.topics.write().await;
+        let topic = match topics.remove(topic_name) {
+            Some(topic) => topic,
+            None => return Ok(()),
+        };
+        let mut topic = topic.lock().await;
+        // Drop the open file handles before removing the directory so the files
+        // can be unlinked on platforms that lock open files.
+        for segment in topic.segments.drain(..) {
+            drop(segment.log_file);
+            drop(segment.index_file);
+            drop(segment.index);
+            drop(segment.timestamps_file);
+        }
+        fs::remove_dir_all(&topic.directory)
+            .await
+            .map_err(error::DeleteTopicError::Io)?;
+        fs::remove_file(self.config.path.join(METADATA_DIRECTORY).join(topic_name))
+            .await
+            .map_err(error::DeleteTopicError::Io)
+    }
+
+    /// Persists the given topic metadata to its file under `topics_meta/`.
+    async fn write_topic_meta(&self, meta: &topic::TopicMetadata) -> std::io::Result<()> {
+        let path = self
+            .config
+            .path
+            .join(METADATA_DIRECTORY)
+            .join(&meta.topic_name);
+        let bytes = meta.to_bytes()?;
+        fs::write(path, bytes).await
+    }
+}
+
+/// An empty metadata value returned for a `GetTopicMeta` request on a topic
+/// that does not exist, until proper error responses are implemented.
+fn empty_topic_meta() -> topic::TopicMetadata {
+    topic::TopicMetadata {
+        topic_name: String::new(),
+        segment_max_size: 0,
+        max_size: 0,
+        retention_message_time: 0,
     }
 }
 
 /// Rejects topic names that would escape the data directory or be ambiguous.
-fn validate_topic_name(name: &str) -> Result<(), error::PutError> {
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
-        Err(error::PutError::InvalidTopicName)
-    } else {
-        Ok(())
+fn is_valid_topic_name(name: &str) -> bool {
+    // Check if empty, too long, or is just current/parent directory references
+    if name.is_empty() || name == "." || name == ".." || name.len() > 255 {
+        return false;
     }
+
+    // Forbidden characters across Windows and Unix-like systems
+    const FORBIDDEN_CHARS: &[char] = &['/', '\\', ':', '*', '?', '"', '<', '>', '|', '\0'];
+
+    // Ensure it contains none of the forbidden characters
+    if name.chars().any(|c| FORBIDDEN_CHARS.contains(&c)) {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -196,6 +313,10 @@ mod tests {
         let _ = fs::remove_dir_all(&path).await;
         let config = StorageConfig { path: path.clone() };
         let storage = Storage::new(config.clone()).await.unwrap();
+        storage
+            .create_topic("events", 1024, 4096, 3600)
+            .await
+            .unwrap();
         storage.put("events", b"one").await.unwrap();
         storage.put("events", b"two").await.unwrap();
         drop(storage);
@@ -216,6 +337,62 @@ mod tests {
             storage.get("events", 1).await.unwrap(),
             Some(b"two".to_vec())
         );
+        let _ = fs::remove_dir_all(path).await;
+    }
+
+    #[tokio::test]
+    async fn topic_meta_round_trips() {
+        let path = std::env::temp_dir().join(format!("petra-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path).await;
+        let config = StorageConfig { path: path.clone() };
+        let storage = Storage::new(config.clone()).await.unwrap();
+
+        storage
+            .create_topic("events", 1024, 4096, 3600)
+            .await
+            .unwrap();
+        let meta = storage.get_topic_meta("events").await.unwrap().unwrap();
+        assert_eq!(meta.topic_name, "events");
+        assert_eq!(meta.segment_max_size, 1024);
+        assert_eq!(meta.max_size, 4096);
+        assert_eq!(meta.retention_message_time, 3600);
+        assert!(
+            fs::try_exists(path.join(METADATA_DIRECTORY).join("events"))
+                .await
+                .unwrap()
+        );
+
+        // Creating an existing topic fails.
+        assert!(matches!(
+            storage.create_topic("events", 1, 1, 1).await,
+            Err(error::CreateTopicError::TopicAlreadyExists)
+        ));
+        // Getting metadata of a missing topic returns nothing.
+        assert_eq!(storage.get_topic_meta("missing").await.unwrap(), None);
+        // Putting to a missing topic is a no-op.
+        storage.put("missing", b"nope").await.unwrap();
+        assert_eq!(storage.get("missing", 0).await.unwrap(), None);
+
+        // Metadata survives a reopen.
+        drop(storage);
+        let storage = Storage::new(config.clone()).await.unwrap();
+        let meta = storage.get_topic_meta("events").await.unwrap().unwrap();
+        assert_eq!(meta.segment_max_size, 1024);
+
+        storage.delete_topic("events").await.unwrap();
+        assert!(
+            !fs::try_exists(path.join(DATA_DIRECTORY).join("events"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !fs::try_exists(path.join(METADATA_DIRECTORY).join("events"))
+                .await
+                .unwrap()
+        );
+        // Deleting a missing topic is a no-op.
+        storage.delete_topic("events").await.unwrap();
+
         let _ = fs::remove_dir_all(path).await;
     }
 }

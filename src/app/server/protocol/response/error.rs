@@ -7,6 +7,7 @@ pub enum ResponseParseError {
     InvalidBodySize,
     UnknownResponseType(u8),
     InvalidBoolean(u8),
+    InvalidTopicName(std::str::Utf8Error),
 }
 impl fmt::Display for ResponseParseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -17,10 +18,18 @@ impl fmt::Display for ResponseParseError {
                 write!(formatter, "unknown response type: {response_type}")
             }
             Self::InvalidBoolean(value) => write!(formatter, "invalid boolean value: {value}"),
+            Self::InvalidTopicName(error) => write!(formatter, "invalid topic name: {error}"),
         }
     }
 }
-impl Error for ResponseParseError {}
+impl Error for ResponseParseError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidTopicName(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 // Write error
 #[derive(Debug)]

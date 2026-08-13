@@ -11,6 +11,9 @@ const REQUEST_HEADER_SIZE: usize = 5;
 pub enum RequestType {
     Get,
     Put,
+    CreateTopic,
+    GetTopicMeta,
+    DeleteTopic,
 }
 
 pub enum Request<'a> {
@@ -21,6 +24,18 @@ pub enum Request<'a> {
     Put {
         topic_name: &'a str,
         message: &'a [u8],
+    },
+    CreateTopic {
+        topic_name: &'a str,
+        segment_max_size: u32,
+        max_size: u32,
+        retention_message_time: u32,
+    },
+    GetTopicMeta {
+        topic_name: &'a str,
+    },
+    DeleteTopic {
+        topic_name: &'a str,
     },
 }
 
@@ -131,6 +146,36 @@ impl<'a> TryFrom<&'a [u8]> for Request<'a> {
                     message: &body[message_start..message_end],
                 })
             }
+            RequestType::CreateTopic => {
+                let mut offset = topic_end;
+                let segment_max_size = read_u32(body, offset)?;
+                offset += 4;
+                let max_size = read_u32(body, offset)?;
+                offset += 4;
+                let retention_message_time = read_u32(body, offset)?;
+                offset += 4;
+                if offset != body.len() {
+                    return Err(error::RequestParseError::InvalidBodySize);
+                }
+                Ok(Self::CreateTopic {
+                    topic_name,
+                    segment_max_size,
+                    max_size,
+                    retention_message_time,
+                })
+            }
+            RequestType::GetTopicMeta => {
+                if topic_end != body.len() {
+                    return Err(error::RequestParseError::InvalidBodySize);
+                }
+                Ok(Self::GetTopicMeta { topic_name })
+            }
+            RequestType::DeleteTopic => {
+                if topic_end != body.len() {
+                    return Err(error::RequestParseError::InvalidBodySize);
+                }
+                Ok(Self::DeleteTopic { topic_name })
+            }
         }
     }
 }
@@ -145,6 +190,13 @@ impl<'a> TryFrom<&Request<'a>> for Vec<u8> {
                 topic_name,
                 message,
             } => (RequestType::Put, *topic_name, 4usize + message.len()),
+            Request::CreateTopic { topic_name, .. } => {
+                (RequestType::CreateTopic, *topic_name, 12usize)
+            }
+            Request::GetTopicMeta { topic_name } => {
+                (RequestType::GetTopicMeta, *topic_name, 0usize)
+            }
+            Request::DeleteTopic { topic_name } => (RequestType::DeleteTopic, *topic_name, 0usize),
         };
         let topic_size = u32::try_from(topic_name.len())
             .map_err(|_| error::RequestEncodeError::FieldTooLarge("topic name"))?;
@@ -169,6 +221,17 @@ impl<'a> TryFrom<&Request<'a>> for Vec<u8> {
                 bytes.extend_from_slice(&message_size.to_be_bytes());
                 bytes.extend_from_slice(message);
             }
+            Request::CreateTopic {
+                segment_max_size,
+                max_size,
+                retention_message_time,
+                ..
+            } => {
+                bytes.extend_from_slice(&segment_max_size.to_be_bytes());
+                bytes.extend_from_slice(&max_size.to_be_bytes());
+                bytes.extend_from_slice(&retention_message_time.to_be_bytes());
+            }
+            Request::GetTopicMeta { .. } | Request::DeleteTopic { .. } => {}
         }
 
         Ok(bytes)
@@ -214,7 +277,7 @@ mod tests {
                 assert_eq!(topic_name, "events");
                 assert_eq!(offset, 42);
             }
-            Request::Put { .. } => panic!("expected get request"),
+            _ => panic!("expected get request"),
         }
     }
 
@@ -234,15 +297,67 @@ mod tests {
                 assert_eq!(topic_name, "events");
                 assert_eq!(message, [0, 1, 255]);
             }
-            Request::Get { .. } => panic!("expected put request"),
+            _ => panic!("expected put request"),
+        }
+    }
+
+    #[test]
+    fn create_topic_round_trips() {
+        let request = Request::CreateTopic {
+            topic_name: "events",
+            segment_max_size: 1024,
+            max_size: 4096,
+            retention_message_time: 3600,
+        };
+        let bytes: Vec<u8> = (&request).try_into().unwrap();
+
+        match Request::try_from(bytes.as_slice()).unwrap() {
+            Request::CreateTopic {
+                topic_name,
+                segment_max_size,
+                max_size,
+                retention_message_time,
+            } => {
+                assert_eq!(topic_name, "events");
+                assert_eq!(segment_max_size, 1024);
+                assert_eq!(max_size, 4096);
+                assert_eq!(retention_message_time, 3600);
+            }
+            _ => panic!("expected create topic request"),
+        }
+    }
+
+    #[test]
+    fn get_topic_meta_round_trips() {
+        let request = Request::GetTopicMeta {
+            topic_name: "events",
+        };
+        let bytes: Vec<u8> = (&request).try_into().unwrap();
+
+        match Request::try_from(bytes.as_slice()).unwrap() {
+            Request::GetTopicMeta { topic_name } => assert_eq!(topic_name, "events"),
+            _ => panic!("expected get topic meta request"),
+        }
+    }
+
+    #[test]
+    fn delete_topic_round_trips() {
+        let request = Request::DeleteTopic {
+            topic_name: "events",
+        };
+        let bytes: Vec<u8> = (&request).try_into().unwrap();
+
+        match Request::try_from(bytes.as_slice()).unwrap() {
+            Request::DeleteTopic { topic_name } => assert_eq!(topic_name, "events"),
+            _ => panic!("expected delete topic request"),
         }
     }
 
     #[test]
     fn rejects_unknown_request_type() {
         assert!(matches!(
-            Request::try_from(&[0, 0, 0, 0, 2][..]),
-            Err(error::RequestParseError::UnknownRequestType(2))
+            Request::try_from(&[0, 0, 0, 0, 6][..]),
+            Err(error::RequestParseError::UnknownRequestType(6))
         ));
     }
 }

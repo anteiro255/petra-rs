@@ -55,6 +55,79 @@ impl std::error::Error for PutError {
 }
 
 #[derive(Debug)]
+pub enum CreateTopicError {
+    InvalidTopicName,
+    TopicAlreadyExists,
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for CreateTopicError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidTopicName => write!(formatter, "topic name is invalid"),
+            Self::TopicAlreadyExists => write!(formatter, "topic already exists"),
+            Self::Io(error) => write!(formatter, "storage I/O error: {error}"),
+        }
+    }
+}
+impl std::error::Error for CreateTopicError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum GetTopicMetaError {
+    TopicNotFound,
+    Io(std::io::Error),
+    CorruptMetadata(String),
+}
+
+impl std::fmt::Display for GetTopicMetaError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TopicNotFound => write!(formatter, "topic not found"),
+            Self::Io(error) => write!(formatter, "storage I/O error: {error}"),
+            Self::CorruptMetadata(topic) => write!(formatter, "corrupt topic metadata: {topic}"),
+        }
+    }
+}
+impl std::error::Error for GetTopicMetaError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum DeleteTopicError {
+    TopicNotFound,
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for DeleteTopicError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TopicNotFound => write!(formatter, "topic not found"),
+            Self::Io(error) => write!(formatter, "storage I/O error: {error}"),
+        }
+    }
+}
+impl std::error::Error for DeleteTopicError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum InitError {
     Io(std::io::Error),
     CorruptTopic(String),

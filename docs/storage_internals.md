@@ -52,4 +52,4 @@ The numbers are UNIX timestamps represented as `u64`
 
 # Topics metadata
 
-Files with topics metadate are stored in `$(PETRA_STORAGE_PATH)/topics_meta/`. The files inside have names being appropriate topics names, that is, files named just `<topic_name>` and they store binary metadata about the topics
+Files with topics metadate are stored in `$(PETRA_STORAGE_PATH)/metadata/`. The files inside have names being appropriate topics names, that is, files named just `<topic_name>` and they store binary metadata about the topics
