@@ -6,10 +6,8 @@ use std::{
     path::PathBuf,
     time::{Duration, SystemTime},
 };
-use tokio::{
-    fs,
-    io::{AsyncSeekExt, AsyncWriteExt},
-};
+use tokio::fs as tokio_fs;
+use tokio_uring::fs;
 
 #[derive(Debug)]
 pub struct Topic {
@@ -24,7 +22,7 @@ pub struct Topic {
 
 /// Metadata describing a topic's configuration.
 ///
-/// Stored as a binary file named `<topic_name>` under `topics_meta/` and
+/// Stored as a binary file named `<topic_name>` under `metadata/` and
 /// returned by the `GetTopicMeta` request. The on-disk / wire layout is:
 /// `u32 topic_name_size`, `topic_name`, `u32 segment_max_size`, `u32 max_size`,
 /// `u32 retention_message_time`.
@@ -94,7 +92,7 @@ impl TopicMetadata {
 
 impl Topic {
     /// Reopens a topic from disk, restoring its segments, the next offset, and
-    /// its metadata (read from the `topics_meta/` file). The topic name is
+    /// its metadata (read from the `metadata/` file). The topic name is
     /// derived from the data directory's file name.
     pub async fn open(
         directory: PathBuf,
@@ -116,7 +114,7 @@ impl Topic {
                     .saturating_add(segment.entry_count as u32)
             })
             .unwrap_or(0);
-        let metadata_bytes = fs::read(&metadata_path)
+        let metadata_bytes = tokio_fs::read(&metadata_path)
             .await
             .map_err(error::InitError::Io)?;
         let metadata = TopicMetadata::from_bytes(&metadata_bytes)
@@ -169,12 +167,13 @@ impl Topic {
             .await
             .map_err(error::PutError::Io)?;
         // Messages are written back-to-back with no separators; the index entry
-        // records where this one starts.
-        current_segment
+        // records where this one starts. tokio-uring writes are positional, so
+        // the offset is the running end of the log.
+        let (res, _buf) = current_segment
             .log_file
-            .write_all(payload)
-            .await
-            .map_err(error::PutError::Io)?;
+            .write_all_at(payload.to_vec(), new_message_position)
+            .await;
+        res.map_err(error::PutError::Io)?;
         // Record the start offset of this message in the index.
         current_segment.index.as_mut().unwrap()[current_segment.entry_count
             * segment::INDEX_ENTRY_SIZE
@@ -196,23 +195,20 @@ impl Topic {
             .unwrap()
             .flush()
             .map_err(error::PutError::Io)?;
-        // Persist the new update time: seek past the creation time (first 8
-        // bytes) and overwrite the update time field.
-        current_segment
+        // Persist the new update time: write it over the trailing 8 bytes of
+        // the timestamps file (the first 8 bytes hold the creation time).
+        let (res, _buf) = current_segment
             .timestamps_file
-            .seek(std::io::SeekFrom::Start(8))
-            .await
-            .map_err(error::PutError::Io)?;
-        current_segment
-            .timestamps_file
-            .write_all(
-                &now.duration_since(std::time::UNIX_EPOCH)
+            .write_all_at(
+                now.duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs()
-                    .to_be_bytes(),
+                    .to_be_bytes()
+                    .to_vec(),
+                segment::TIMESTAMP_ENTRY_SIZE as u64,
             )
-            .await
-            .map_err(error::PutError::Io)?;
+            .await;
+        res.map_err(error::PutError::Io)?;
         current_segment
             .timestamps_file
             .sync_data()

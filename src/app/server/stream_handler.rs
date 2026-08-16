@@ -1,9 +1,6 @@
 use std::{net::SocketAddr, sync::Arc};
 
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-};
+use tokio_uring::net::TcpStream;
 
 use crate::app::{
     config::ServerConfig,
@@ -47,7 +44,15 @@ impl Handler {
             match self.handle_letter().await {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    // Shut the socket down so the peer sees the close promptly.
+                    // Without this, the in-flight read op (parked in the uring
+                    // driver after a timeout) keeps a reference to the fd alive
+                    // until the kernel completes it, which never happens while
+                    // the peer stays silent.
+                    let _ = self.stream.shutdown(std::net::Shutdown::Both);
+                    return Err(error);
+                }
             }
         }
 
@@ -57,27 +62,66 @@ impl Handler {
 
     async fn handle_letter(&mut self) -> std::io::Result<()> {
         let mut letter_header = [0u8; LETTER_HEADER_SIZE];
+        let mut header_len;
+        // tokio-uring reads are ownership-based: `read` consumes a buffer and
+        // returns it with `len` set to however many bytes arrived. Partial
+        // reads can happen without EOF, so letters are accumulated by loop.
+        // The idle timeout bounds the wait for the first byte of a letter;
+        // the read timeout bounds the rest of the letter. Both wrap the read
+        // in a tokio timer (the tokio-uring runtime is a tokio runtime).
         match self.config.idle_timeout {
             Some(timeout) => {
-                tokio::time::timeout(timeout, self.stream.read_exact(&mut letter_header[..1]))
+                let (result, byte) = tokio::time::timeout(timeout, self.stream.read(vec![0u8; 1]))
                     .await
-                    .map_err(|_| timed_out("idle timeout waiting for a letter"))??;
+                    .map_err(|_| timed_out("idle timeout waiting for a letter"))?;
+                result?;
+                byte_is_empty(&byte)?;
+                letter_header[0] = byte[0];
             }
             None => {
-                self.stream.read_exact(&mut letter_header[..1]).await?;
+                let (result, byte) = self.stream.read(vec![0u8; 1]).await;
+                result?;
+                byte_is_empty(&byte)?;
+                letter_header[0] = byte[0];
             }
         }
+        header_len = 1;
 
         tokio::time::timeout(self.config.read_timeout, async {
-            self.stream.read_exact(&mut letter_header[1..]).await?;
-            let letter_size = u32::from_be_bytes(letter_header) as usize;
+            // Finish the header, reading as much as arrives in one shot.
+            while header_len < LETTER_HEADER_SIZE {
+                let (result, bytes) = self
+                    .stream
+                    .read(vec![0u8; LETTER_HEADER_SIZE - header_len])
+                    .await;
+                let count = result?;
+                if count == 0 {
+                    return Err(closed_eof(
+                        "the connection closed while reading a letter header",
+                    ));
+                }
+                letter_header[header_len..header_len + count].copy_from_slice(&bytes[..count]);
+                header_len += count;
+            }
 
+            let letter_size = u32::from_be_bytes(letter_header) as usize;
             self.request_buffer.clear();
             self.request_buffer
                 .try_reserve_exact(letter_size)
                 .map_err(|_| invalid_data("request letter is too large"))?;
-            self.request_buffer.resize(letter_size, 0);
-            self.stream.read_exact(&mut self.request_buffer).await
+            // Read the body, looping on partial reads (which a slow client or
+            // full socket buffers can produce).
+            let mut received = 0;
+            while received < letter_size {
+                let (result, bytes) = self.stream.read(vec![0u8; letter_size - received]).await;
+                let count = result?;
+                if count == 0 {
+                    return Err(closed_eof("before the letter arrived in full"));
+                }
+                self.request_buffer.extend_from_slice(&bytes[..count]);
+                received += count;
+            }
+            Ok::<(), std::io::Error>(())
         })
         .await
         .map_err(|_| timed_out("read timeout while reading a letter"))??;
@@ -147,8 +191,31 @@ impl Handler {
             .and_then(|size| u32::try_from(size).ok())
             .ok_or_else(|| invalid_data("response letter is too large"))?;
         self.response_buffer[..LETTER_HEADER_SIZE].copy_from_slice(&response_size.to_be_bytes());
-        self.stream.write_all(&self.response_buffer).await
+        // Writes are ownership-based too: hand the buffer to `write_all` and
+        // take it back so it can be reused as scratch for the next letter.
+        let (result, buf) = self
+            .stream
+            .write_all(std::mem::take(&mut self.response_buffer))
+            .await;
+        result?;
+        self.response_buffer = buf;
+        Ok(())
     }
+}
+
+fn byte_is_empty(byte: &[u8]) -> std::io::Result<()> {
+    if byte.is_empty() {
+        Err(closed_eof("before a letter arrived"))
+    } else {
+        Ok(())
+    }
+}
+
+fn closed_eof(phase: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        format!("the connection closed {phase}"),
+    )
 }
 
 fn append_get_response(buffer: &mut Vec<u8>, message: &[u8]) -> std::io::Result<()> {

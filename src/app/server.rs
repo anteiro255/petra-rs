@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tokio::net::TcpListener;
+use tokio_uring::net::TcpListener;
 
 use crate::app::config::ServerConfig;
 
@@ -20,7 +20,7 @@ impl Server {
     }
 
     pub async fn run(&self) -> std::io::Result<()> {
-        let listener = TcpListener::bind(self.config.address).await?;
+        let listener = TcpListener::bind(self.config.address)?;
         tracing::info!(address = %self.config.address, "The server started listening");
 
         loop {
@@ -31,7 +31,7 @@ impl Server {
                 Arc::clone(&self.storage),
                 self.config.clone(),
             );
-            tokio::spawn(async move {
+            tokio_uring::spawn(async move {
                 if let Err(error) = handler.handle().await {
                     tracing::error!(%error, address = %addr, "connection handler failed");
                 }

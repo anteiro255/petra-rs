@@ -4,10 +4,8 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{
-    fs::{self, File, OpenOptions},
-    io::AsyncWriteExt,
-};
+use tokio::fs as tokio_fs;
+use tokio_uring::fs::{File, OpenOptions};
 
 // A segment is the unit of storage and deletion for a topic. It is the set of
 // three files that share the same numeric stem `<number>`:
@@ -54,6 +52,30 @@ pub struct Segment {
     pub timestamps_file: File,
 }
 
+/// Writes a full buffer at a fixed offset and waits for the completion.
+///
+/// `tokio_uring` writes are positional and ownership-based, so unlike the
+/// previous `AsyncWriteExt::write_all` there is no in-memory cursor: the caller
+/// tracks the file offset instead.
+async fn write_at_all(file: &File, buf: Vec<u8>, offset: u64) -> std::io::Result<()> {
+    let (res, _buf) = file.write_all_at(buf, offset).await;
+    res
+}
+
+/// Resizes a `tokio_uring` file to exactly `len` bytes.
+///
+/// `tokio_uring::fs::File` has no truncate/set_len API, so the resize is done
+/// on the raw fd with `ftruncate` (which both grows and shrinks regular files).
+async fn resize_index_file(file: &File, len: u64) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    let res = unsafe { libc::ftruncate(fd, len as libc::off_t) };
+    if res == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub async fn create(
     directory: &Path,
     base_offset: u32,
@@ -61,18 +83,24 @@ pub async fn create(
 ) -> Result<Segment, std::io::Error> {
     let stem = base_offset.to_string();
     let timestamp = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let timestamp_bytes = timestamp.to_be_bytes();
 
     // A brand-new segment has exactly one message so far (the one that triggered
     // its creation), so both creation and update time are the current time.
-    let mut timestamps = OpenOptions::new()
+    let timestamps = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(directory.join(format!("{stem}.timestamps")))
         .await?;
-    timestamps.write_all(&timestamp.to_be_bytes()).await?;
-    timestamps.write_all(&timestamp.to_be_bytes()).await?;
+    write_at_all(&timestamps, timestamp_bytes.to_vec(), 0).await?;
+    write_at_all(
+        &timestamps,
+        timestamp_bytes.to_vec(),
+        TIMESTAMP_ENTRY_SIZE as u64,
+    )
+    .await?;
     timestamps.sync_data().await?;
 
     let log = OpenOptions::new()
@@ -90,7 +118,7 @@ pub async fn create(
         .await?;
     // The index is memory-mapped, and mapping an empty file is not allowed, so
     // pre-size it to one entry. The first real write overwrites this slot.
-    index_file.set_len(INDEX_ENTRY_SIZE as u64).await?;
+    resize_index_file(&index_file, INDEX_ENTRY_SIZE as u64).await?;
     let index = unsafe { MmapMut::map_mut(&index_file)? };
     Ok(Segment {
         base_offset,
@@ -118,9 +146,7 @@ impl Segment {
         // Persist any pending writes before dropping the map.
         self.index.as_ref().unwrap().flush()?;
         let _ = self.index.take();
-        self.index_file
-            .set_len((needed * INDEX_ENTRY_SIZE) as u64)
-            .await?;
+        resize_index_file(&self.index_file, (needed * INDEX_ENTRY_SIZE) as u64).await?;
         self.index = Some(unsafe { MmapMut::map_mut(&self.index_file)? });
         Ok(())
     }
@@ -145,8 +171,11 @@ impl Segment {
 /// then opened and its index and timestamps are read back.
 pub async fn load_from_fs(directory: PathBuf, name: String) -> Result<Vec<Segment>, InitError> {
     // Collect the numeric stems of every segment by looking for `.log` files.
+    // Directory listing uses tokio's fs: tokio-uring 0.5 ships no read_dir.
     let mut bases = Vec::new();
-    let mut entries = fs::read_dir(&directory).await.map_err(InitError::Io)?;
+    let mut entries = tokio_fs::read_dir(&directory)
+        .await
+        .map_err(InitError::Io)?;
     while let Some(entry) = entries.next_entry().await.map_err(InitError::Io)? {
         if entry.path().extension().and_then(|x| x.to_str()) == Some("log") {
             bases.push(
@@ -165,7 +194,7 @@ pub async fn load_from_fs(directory: PathBuf, name: String) -> Result<Vec<Segmen
     for base in bases {
         let stem = base.to_string();
         // Read the two timestamps: creation (first message) and update (last message).
-        let file_timestamps_bytes = fs::read(directory.join(format!("{stem}.timestamps")))
+        let file_timestamps_bytes = tokio_fs::read(directory.join(format!("{stem}.timestamps")))
             .await
             .map_err(InitError::Io)?;
         if file_timestamps_bytes.len() != 2 * TIMESTAMP_ENTRY_SIZE {
@@ -187,8 +216,9 @@ pub async fn load_from_fs(directory: PathBuf, name: String) -> Result<Vec<Segmen
             .open(directory.join(format!("{stem}.index")))
             .await
             .map_err(InitError::Io)?;
-        let log_file_size = log_file.metadata().await.map_err(InitError::Io)?.len();
-        let index_file_size = index_file.metadata().await.map_err(InitError::Io)?.len();
+        let log_file_size = log_file.statx().await.map_err(InitError::Io)?.stx_size;
+        let index_file_size = index_file.statx().await.map_err(InitError::Io)?.stx_size;
+
         // The index grows exactly to the number of entries, so the entry count is
         // the file length divided by the entry size. An empty segment has an empty
         // log, which lets us distinguish it from a segment with a single entry
@@ -201,8 +231,7 @@ pub async fn load_from_fs(directory: PathBuf, name: String) -> Result<Vec<Segmen
         // An empty segment has a zero-length index file; give it one slot so it
         // can be mapped (mapping an empty file is not allowed).
         if index_file_size == 0 {
-            index_file
-                .set_len(INDEX_ENTRY_SIZE as u64)
+            resize_index_file(&index_file, INDEX_ENTRY_SIZE as u64)
                 .await
                 .map_err(InitError::Io)?;
         }

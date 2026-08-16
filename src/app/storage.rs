@@ -1,9 +1,10 @@
 use crate::app::{config::StorageConfig, server::protocol};
 use std::{collections::HashMap, sync::Arc};
 use tokio::{
-    fs,
+    fs as tokio_fs,
     sync::{Mutex, RwLock},
 };
+use tokio_uring::fs as uring_fs;
 
 pub mod error;
 mod segment;
@@ -29,11 +30,11 @@ impl Storage {
     /// Initializes the storage directories and reopens every topic found on disk.
     pub async fn new(config: StorageConfig) -> Result<Self, error::InitError> {
         let data = config.path.join(DATA_DIRECTORY);
-        fs::create_dir_all(&data)
+        uring_fs::create_dir_all(&data)
             .await
             .map_err(error::InitError::Io)?;
         let metadata_directory = config.path.join(METADATA_DIRECTORY);
-        fs::create_dir_all(&metadata_directory)
+        uring_fs::create_dir_all(&metadata_directory)
             .await
             .map_err(error::InitError::Io)?;
         let storage = Self {
@@ -41,7 +42,11 @@ impl Storage {
             topics: RwLock::new(HashMap::new()),
         };
         // Reopen each existing topic directory so data survives restarts.
-        let mut dirs = fs::read_dir(data).await.map_err(error::InitError::Io)?;
+        // Directory listing is done with tokio's fs (tokio-uring ships no
+        // read_dir); per-file operations use tokio-uring.
+        let mut dirs = tokio_fs::read_dir(&data)
+            .await
+            .map_err(error::InitError::Io)?;
         while let Some(entry) = dirs.next_entry().await.map_err(error::InitError::Io)? {
             if entry
                 .file_type()
@@ -166,25 +171,20 @@ impl Storage {
         } else {
             segment.size
         };
-        use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        segment
+        // The read is positional; `read_at` hands ownership of the buffer to
+        // the kernel and returns it with `len` set to the bytes read.
+        let (res, buf) = segment
             .log_file
-            .seek(std::io::SeekFrom::Start(position))
-            .await
-            .map_err(error::GetError::Io)?;
-        let mut message = vec![0; (end - position) as usize];
-        segment
-            .log_file
-            .read_exact(&mut message)
-            .await
-            .map_err(error::GetError::Io)?;
-        Ok(Some(message))
+            .read_at(vec![0u8; (end - position) as usize], position)
+            .await;
+        res.map_err(error::GetError::Io)?;
+        Ok(Some(buf))
     }
 
     /// Creates a new topic with the given configuration.
     ///
     /// The topic's data directory is created under `data/` and its metadata is
-    /// persisted as a file named `<topic_name>` under `topics_meta/`. Creating an
+    /// persisted as a file named `<topic_name>` under `metadata/`. Creating an
     /// already-existing topic is an error.
     pub async fn create_topic(
         &self,
@@ -201,7 +201,7 @@ impl Storage {
             return Err(error::CreateTopicError::TopicAlreadyExists);
         }
         let data_directory = self.config.path.join(DATA_DIRECTORY).join(topic_name);
-        fs::create_dir_all(&data_directory)
+        uring_fs::create_dir_all(&data_directory)
             .await
             .map_err(error::CreateTopicError::Io)?;
         let metadata = topic::TopicMetadata {
@@ -229,7 +229,7 @@ impl Storage {
         topic_name: &str,
     ) -> Result<Option<topic::TopicMetadata>, error::GetTopicMetaError> {
         let path = self.config.path.join(METADATA_DIRECTORY).join(topic_name);
-        let bytes = match fs::read(&path).await {
+        let bytes = match tokio_fs::read(&path).await {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error::GetTopicMetaError::Io(error)),
@@ -256,15 +256,26 @@ impl Storage {
             drop(segment.index);
             drop(segment.timestamps_file);
         }
-        fs::remove_dir_all(&topic.directory)
+        // tokio-uring has no recursive directory removal; the topic directories
+        // only contain regular files, so remove them individually first.
+        if let Ok(mut dirs) = tokio_fs::read_dir(&topic.directory).await {
+            let mut paths = Vec::new();
+            while let Ok(Some(entry)) = dirs.next_entry().await {
+                paths.push(entry.path());
+            }
+            for path in paths {
+                let _ = tokio_fs::remove_file(path).await;
+            }
+        }
+        uring_fs::remove_dir(&topic.directory)
             .await
             .map_err(error::DeleteTopicError::Io)?;
-        fs::remove_file(self.config.path.join(METADATA_DIRECTORY).join(topic_name))
+        uring_fs::remove_file(self.config.path.join(METADATA_DIRECTORY).join(topic_name))
             .await
             .map_err(error::DeleteTopicError::Io)
     }
 
-    /// Persists the given topic metadata to its file under `topics_meta/`.
+    /// Persists the given topic metadata to its file under `metadata/`.
     async fn write_topic_meta(&self, meta: &topic::TopicMetadata) -> std::io::Result<()> {
         let path = self
             .config
@@ -272,7 +283,7 @@ impl Storage {
             .join(METADATA_DIRECTORY)
             .join(&meta.topic_name);
         let bytes = meta.to_bytes()?;
-        fs::write(path, bytes).await
+        tokio_fs::write(path, bytes).await
     }
 }
 
@@ -307,92 +318,86 @@ fn is_valid_topic_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn persists_segmented_topic_across_reopen() {
-        let path = std::env::temp_dir().join(format!("petra-segments-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&path).await;
-        let config = StorageConfig { path: path.clone() };
-        let storage = Storage::new(config.clone()).await.unwrap();
-        storage
-            .create_topic("events", 1024, 4096, 3600)
-            .await
-            .unwrap();
-        storage.put("events", b"one").await.unwrap();
-        storage.put("events", b"two").await.unwrap();
-        drop(storage);
-        let topic_path = path.join(DATA_DIRECTORY).join("events");
-        assert!(fs::try_exists(topic_path.join("0.log")).await.unwrap());
-        assert!(fs::try_exists(topic_path.join("0.index")).await.unwrap());
-        assert!(
-            fs::try_exists(topic_path.join("0.timestamps"))
-                .await
-                .unwrap()
-        );
-        let storage = Storage::new(config).await.unwrap();
-        assert_eq!(
-            storage.get("events", 0).await.unwrap(),
-            Some(b"one".to_vec())
-        );
-        assert_eq!(
-            storage.get("events", 1).await.unwrap(),
-            Some(b"two".to_vec())
-        );
-        let _ = fs::remove_dir_all(path).await;
+
+    // tokio-uring's `File` is `!Send`, so the async tests cannot use
+    // `#[tokio::test]` cross-thread runtimes. The single-threaded
+    // `tokio_uring::start` runtime is used instead, and the storage tests are
+    // driven from a future that runs on it.
+
+    fn temp_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("petra-{label}-{}", std::process::id()))
     }
 
-    #[tokio::test]
-    async fn topic_meta_round_trips() {
-        let path = std::env::temp_dir().join(format!("petra-meta-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&path).await;
+    #[test]
+    fn persists_segmented_topic_across_reopen() {
+        let path = temp_path("segments");
+        std::fs::remove_dir_all(&path).ok();
         let config = StorageConfig { path: path.clone() };
-        let storage = Storage::new(config.clone()).await.unwrap();
-
-        storage
-            .create_topic("events", 1024, 4096, 3600)
-            .await
-            .unwrap();
-        let meta = storage.get_topic_meta("events").await.unwrap().unwrap();
-        assert_eq!(meta.topic_name, "events");
-        assert_eq!(meta.segment_max_size, 1024);
-        assert_eq!(meta.max_size, 4096);
-        assert_eq!(meta.retention_message_time, 3600);
-        assert!(
-            fs::try_exists(path.join(METADATA_DIRECTORY).join("events"))
+        tokio_uring::start(async {
+            let storage = Storage::new(config.clone()).await.unwrap();
+            storage
+                .create_topic("events", 1024, 4096, 3600)
                 .await
-                .unwrap()
-        );
+                .unwrap();
+            storage.put("events", b"one").await.unwrap();
+            storage.put("events", b"two").await.unwrap();
+            drop(storage);
+            let topic_path = path.join(DATA_DIRECTORY).join("events");
+            assert!(topic_path.join("0.log").exists());
+            assert!(topic_path.join("0.index").exists());
+            assert!(topic_path.join("0.timestamps").exists());
+            let storage = Storage::new(config).await.unwrap();
+            assert_eq!(
+                storage.get("events", 0).await.unwrap(),
+                Some(b"one".to_vec())
+            );
+            assert_eq!(
+                storage.get("events", 1).await.unwrap(),
+                Some(b"two".to_vec())
+            );
+            let _ = std::fs::remove_dir_all(&path);
+        });
+    }
 
-        // Creating an existing topic fails.
-        assert!(matches!(
-            storage.create_topic("events", 1, 1, 1).await,
-            Err(error::CreateTopicError::TopicAlreadyExists)
-        ));
-        // Getting metadata of a missing topic returns nothing.
-        assert_eq!(storage.get_topic_meta("missing").await.unwrap(), None);
-        // Putting to a missing topic is a no-op.
-        storage.put("missing", b"nope").await.unwrap();
-        assert_eq!(storage.get("missing", 0).await.unwrap(), None);
-
-        // Metadata survives a reopen.
-        drop(storage);
-        let storage = Storage::new(config.clone()).await.unwrap();
-        let meta = storage.get_topic_meta("events").await.unwrap().unwrap();
-        assert_eq!(meta.segment_max_size, 1024);
-
-        storage.delete_topic("events").await.unwrap();
-        assert!(
-            !fs::try_exists(path.join(DATA_DIRECTORY).join("events"))
+    #[test]
+    fn topic_meta_round_trips() {
+        let path = temp_path("meta");
+        std::fs::remove_dir_all(&path).ok();
+        let config = StorageConfig { path: path.clone() };
+        let result = tokio_uring::start(async {
+            let storage = Storage::new(config.clone()).await.unwrap();
+            storage
+                .create_topic("events", 1024, 4096, 3600)
                 .await
-                .unwrap()
-        );
-        assert!(
-            !fs::try_exists(path.join(METADATA_DIRECTORY).join("events"))
-                .await
-                .unwrap()
-        );
-        // Deleting a missing topic is a no-op.
-        storage.delete_topic("events").await.unwrap();
-
-        let _ = fs::remove_dir_all(path).await;
+                .unwrap();
+            let meta = storage.get_topic_meta("events").await.unwrap().unwrap();
+            assert_eq!(meta.topic_name, "events");
+            assert_eq!(meta.segment_max_size, 1024);
+            assert_eq!(meta.max_size, 4096);
+            assert_eq!(meta.retention_message_time, 3600);
+            assert!(path.join(METADATA_DIRECTORY).join("events").exists());
+            // Creating an existing topic fails.
+            assert!(matches!(
+                storage.create_topic("events", 1, 1, 1).await,
+                Err(error::CreateTopicError::TopicAlreadyExists)
+            ));
+            // Getting metadata of a missing topic returns nothing.
+            assert_eq!(storage.get_topic_meta("missing").await.unwrap(), None);
+            // Putting to a missing topic is a no-op.
+            storage.put("missing", b"nope").await.unwrap();
+            assert_eq!(storage.get("missing", 0).await.unwrap(), None);
+            // Metadata survives a reopen.
+            drop(storage);
+            let storage = Storage::new(config.clone()).await.unwrap();
+            let meta = storage.get_topic_meta("events").await.unwrap().unwrap();
+            assert_eq!(meta.segment_max_size, 1024);
+            storage.delete_topic("events").await.unwrap();
+            assert!(!path.join(DATA_DIRECTORY).join("events").exists());
+            assert!(!path.join(METADATA_DIRECTORY).join("events").exists());
+            // Deleting a missing topic is a no-op.
+            storage.delete_topic("events").await.unwrap();
+            let _ = std::fs::remove_dir_all(&path);
+        });
+        result
     }
 }
