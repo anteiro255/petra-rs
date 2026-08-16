@@ -1,3 +1,4 @@
+use crate::app::server::protocol::{Response, ResponseError, ResponseOK};
 use crate::app::{config::StorageConfig, server::protocol};
 use std::{collections::HashMap, sync::Arc};
 use tokio::{
@@ -67,64 +68,56 @@ impl Storage {
     }
 
     /// Dispatches a parsed protocol request to the matching storage operation.
-    pub async fn exec_req(&self, request: &protocol::Request<'_>) -> protocol::Response<'static> {
+    pub async fn exec_req(&self, request: &protocol::Request<'_>) -> protocol::Response {
         match request {
-            protocol::Request::Get { topic_name, offset } => protocol::Response::Get(
-                self.get(topic_name, *offset)
-                    .await
-                    .map(|message| message.map(std::borrow::Cow::Owned).unwrap_or_default()),
-            ),
+            protocol::Request::Get { topic_name, offset } => self.get(topic_name, *offset).await,
             protocol::Request::Put {
                 topic_name,
                 message,
-            } => protocol::Response::Put(self.put(topic_name, message).await),
+            } => self.put(topic_name, message).await,
             protocol::Request::CreateTopic {
                 topic_name,
                 segment_max_size,
                 max_size,
                 retention_message_time,
-            } => protocol::Response::CreateTopic(
+            } => {
                 self.create_topic(
                     topic_name,
                     *segment_max_size,
                     *max_size,
                     *retention_message_time,
                 )
-                .await,
-            ),
-            protocol::Request::GetTopicMeta { topic_name } => protocol::Response::GetTopicMeta(
-                self.get_topic_meta(topic_name)
-                    .await
-                    .map(|meta| meta.unwrap_or_else(empty_topic_meta)),
-            ),
-            protocol::Request::DeleteTopic { topic_name } => {
-                protocol::Response::DeleteTopic(self.delete_topic(topic_name).await)
+                .await
             }
+            protocol::Request::GetTopicMeta { topic_name } => self.get_topic_meta(topic_name).await,
+            protocol::Request::DeleteTopic { topic_name } => self.delete_topic(topic_name).await,
         }
     }
 
     /// Appends a message to a topic. If the topic does not exist, this is a
     /// no-op: topics are only created through `create_topic`.
-    pub async fn put(&self, topic_name: &str, payload: &[u8]) -> Result<(), error::PutError> {
+    pub async fn put(&self, topic_name: &str, payload: &[u8]) -> Response {
         if !is_valid_topic_name(topic_name) {
-            return Err(error::PutError::InvalidTopicName);
+            return Err(ResponseError::InvalidTopicName);
         }
         let topic = match self.topics.read().await.get(topic_name).cloned() {
             Some(topic) => topic,
-            None => return Ok(()),
+            None => return Ok(ResponseOK::Put),
         };
-        topic.lock().await.append(payload).await
+        match topic.lock().await.append(payload).await {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                tracing::error!(%error, topic = topic_name, "failed to append message");
+                Err(ResponseError::Internal)
+            }
+        }
     }
 
-    /// Reads the message at the given topic offset, if it still exists.
-    pub async fn get(
-        &self,
-        topic_name: &str,
-        offset: u32,
-    ) -> Result<Option<Vec<u8>>, error::GetError> {
+    /// Reads the message at the given topic offset.
+    pub async fn get(&self, topic_name: &str, offset: u32) -> Response {
         let topic = match self.topics.read().await.get(topic_name).cloned() {
             Some(topic) => topic,
-            None => return Ok(None),
+            None => return Err(ResponseError::TopicNotFound),
         };
         let mut topic = topic.lock().await;
         // Find the newest segment whose base offset is at or below the requested
@@ -137,13 +130,13 @@ impl Storage {
             .find(|segment| segment.base_offset <= offset)
         {
             Some(segment) => segment,
-            None => return Ok(None),
+            None => return Err(ResponseError::NoValueAtOffset),
         };
         // Position of the message within the segment: its topic offset minus the
         // segment's base offset gives the index into the index file.
         let index_in_entry = offset - segment.base_offset;
         if index_in_entry as usize >= segment.entry_count {
-            return Ok(None);
+            return Err(ResponseError::NoValueAtOffset);
         }
         // Find the offset of the message via the segment index(data structure) by index(serial number) of the message
         let position = u64::from_be_bytes(
@@ -167,24 +160,25 @@ impl Storage {
             segment.size
         };
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        segment
-            .log_file
-            .seek(std::io::SeekFrom::Start(position))
-            .await
-            .map_err(error::GetError::Io)?;
-        let mut message = vec![0; (end - position) as usize];
-        segment
-            .log_file
-            .read_exact(&mut message)
-            .await
-            .map_err(error::GetError::Io)?;
-        Ok(Some(message))
+        let result = async {
+            segment
+                .log_file
+                .seek(std::io::SeekFrom::Start(position))
+                .await?;
+            let mut message = vec![0; (end - position) as usize];
+            segment.log_file.read_exact(&mut message).await?;
+            Ok::<_, std::io::Error>(message)
+        }
+        .await;
+        result
+            .map(ResponseOK::Get)
+            .map_err(|error| log_internal_error(error, "failed to read message"))
     }
 
     /// Creates a new topic with the given configuration.
     ///
     /// The topic's data directory is created under `data/` and its metadata is
-    /// persisted as a file named `<topic_name>` under `topics_meta/`. Creating an
+    /// persisted as a file named `<topic_name>` under `metadata/`. Creating an
     /// already-existing topic is an error.
     pub async fn create_topic(
         &self,
@@ -192,18 +186,18 @@ impl Storage {
         segment_max_size: u32,
         max_size: u32,
         retention_message_time: u32,
-    ) -> Result<(), error::CreateTopicError> {
+    ) -> Response {
         if !is_valid_topic_name(topic_name) {
-            return Err(error::CreateTopicError::InvalidTopicName);
+            return Err(ResponseError::InvalidTopicName);
         }
         let mut topics = self.topics.write().await;
         if topics.contains_key(topic_name) {
-            return Err(error::CreateTopicError::TopicAlreadyExists);
+            return Err(ResponseError::TopicAlreadyExists);
         }
         let data_directory = self.config.path.join(DATA_DIRECTORY).join(topic_name);
         fs::create_dir_all(&data_directory)
             .await
-            .map_err(error::CreateTopicError::Io)?;
+            .map_err(|error| log_internal_error(error, "failed to create topic directory"))?;
         let metadata = topic::TopicMetadata {
             topic_name: topic_name.to_owned(),
             segment_max_size,
@@ -217,35 +211,42 @@ impl Storage {
             metadata: metadata.clone(),
         }));
         topics.insert(topic_name.to_owned(), Arc::clone(&topic));
-        self.write_topic_meta(&metadata)
-            .await
-            .map_err(error::CreateTopicError::Io)
+        if let Err(error) = self.write_topic_meta(&metadata).await {
+            tracing::error!(%error, topic = topic_name, "failed to persist topic metadata");
+            return Err(ResponseError::Internal);
+        }
+        Ok(ResponseOK::CreateTopic)
     }
 
-    /// Returns the metadata of the topic with the given name, or `None` if the
+    /// Returns the metadata of the topic with the given name, or an error if the
     /// topic does not exist.
-    pub async fn get_topic_meta(
-        &self,
-        topic_name: &str,
-    ) -> Result<Option<topic::TopicMetadata>, error::GetTopicMetaError> {
+    pub async fn get_topic_meta(&self, topic_name: &str) -> Response {
         let path = self.config.path.join(METADATA_DIRECTORY).join(topic_name);
         let bytes = match fs::read(&path).await {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error::GetTopicMetaError::Io(error)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ResponseError::TopicNotFound);
+            }
+            Err(error) => {
+                return Err(log_internal_error(error, "reading topic metadata"));
+            }
         };
-        topic::TopicMetadata::from_bytes(&bytes)
-            .map(Some)
-            .map_err(|_| error::GetTopicMetaError::CorruptMetadata(topic_name.to_owned()))
+        match topic::TopicMetadata::from_bytes(&bytes) {
+            Ok(meta) => Ok(ResponseOK::GetTopicMeta(meta)),
+            Err(error) => {
+                tracing::error!(%error, topic = topic_name, "topic metadata is corrupt");
+                Err(ResponseError::Internal)
+            }
+        }
     }
 
     /// Deletes the topic with the given name, removing its data directory and
     /// its metadata file. If the topic does not exist, this is a no-op.
-    pub async fn delete_topic(&self, topic_name: &str) -> Result<(), error::DeleteTopicError> {
+    pub async fn delete_topic(&self, topic_name: &str) -> Response {
         let mut topics = self.topics.write().await;
         let topic = match topics.remove(topic_name) {
             Some(topic) => topic,
-            None => return Ok(()),
+            None => return Ok(ResponseOK::DeleteTopic),
         };
         let mut topic = topic.lock().await;
         // Drop the open file handles before removing the directory so the files
@@ -258,13 +259,14 @@ impl Storage {
         }
         fs::remove_dir_all(&topic.directory)
             .await
-            .map_err(error::DeleteTopicError::Io)?;
+            .map_err(|error| log_internal_error(error, "removing topic directory"))?;
         fs::remove_file(self.config.path.join(METADATA_DIRECTORY).join(topic_name))
             .await
-            .map_err(error::DeleteTopicError::Io)
+            .map_err(|error| log_internal_error(error, "removing topic metadata file"))?;
+        Ok(ResponseOK::DeleteTopic)
     }
 
-    /// Persists the given topic metadata to its file under `topics_meta/`.
+    /// Persists the given topic metadata to its file under `metadata/`.
     async fn write_topic_meta(&self, meta: &topic::TopicMetadata) -> std::io::Result<()> {
         let path = self
             .config
@@ -276,15 +278,14 @@ impl Storage {
     }
 }
 
-/// An empty metadata value returned for a `GetTopicMeta` request on a topic
-/// that does not exist, until proper error responses are implemented.
-fn empty_topic_meta() -> topic::TopicMetadata {
-    topic::TopicMetadata {
-        topic_name: String::new(),
-        segment_max_size: 0,
-        max_size: 0,
-        retention_message_time: 0,
-    }
+/// Logs an unexpected internal error and collapses it to the opaque
+/// `Internal` error so no internal detail leaks to the client.
+fn log_internal_error(
+    error: impl std::fmt::Display + std::fmt::Debug,
+    context: &str,
+) -> ResponseError {
+    tracing::error!(%error, "storage: {context}");
+    ResponseError::Internal
 }
 
 /// Rejects topic names that would escape the data directory or be ambiguous.
@@ -331,12 +332,17 @@ mod tests {
         let storage = Storage::new(config).await.unwrap();
         assert_eq!(
             storage.get("events", 0).await.unwrap(),
-            Some(b"one".to_vec())
+            ResponseOK::Get(b"one".to_vec())
         );
         assert_eq!(
             storage.get("events", 1).await.unwrap(),
-            Some(b"two".to_vec())
+            ResponseOK::Get(b"two".to_vec())
         );
+        // Requesting an offset beyond the last message is an error.
+        assert!(matches!(
+            storage.get("events", 2).await,
+            Err(ResponseError::NoValueAtOffset)
+        ));
         let _ = fs::remove_dir_all(path).await;
     }
 
@@ -351,7 +357,10 @@ mod tests {
             .create_topic("events", 1024, 4096, 3600)
             .await
             .unwrap();
-        let meta = storage.get_topic_meta("events").await.unwrap().unwrap();
+        let meta = storage.get_topic_meta("events").await.unwrap();
+        let ResponseOK::GetTopicMeta(meta) = meta else {
+            panic!("expected get topic meta response");
+        };
         assert_eq!(meta.topic_name, "events");
         assert_eq!(meta.segment_max_size, 1024);
         assert_eq!(meta.max_size, 4096);
@@ -365,18 +374,28 @@ mod tests {
         // Creating an existing topic fails.
         assert!(matches!(
             storage.create_topic("events", 1, 1, 1).await,
-            Err(error::CreateTopicError::TopicAlreadyExists)
+            Err(ResponseError::TopicAlreadyExists)
         ));
-        // Getting metadata of a missing topic returns nothing.
-        assert_eq!(storage.get_topic_meta("missing").await.unwrap(), None);
+        // Getting metadata of a missing topic fails.
+        assert!(matches!(
+            storage.get_topic_meta("missing").await,
+            Err(ResponseError::TopicNotFound)
+        ));
         // Putting to a missing topic is a no-op.
         storage.put("missing", b"nope").await.unwrap();
-        assert_eq!(storage.get("missing", 0).await.unwrap(), None);
+        // Getting from a missing topic fails.
+        assert!(matches!(
+            storage.get("missing", 0).await,
+            Err(ResponseError::TopicNotFound)
+        ));
 
         // Metadata survives a reopen.
         drop(storage);
         let storage = Storage::new(config.clone()).await.unwrap();
-        let meta = storage.get_topic_meta("events").await.unwrap().unwrap();
+        let meta = storage.get_topic_meta("events").await.unwrap();
+        let ResponseOK::GetTopicMeta(meta) = meta else {
+            panic!("expected get topic meta response");
+        };
         assert_eq!(meta.segment_max_size, 1024);
 
         storage.delete_topic("events").await.unwrap();

@@ -2,6 +2,7 @@ use super::{
     error,
     segment::{self, Segment},
 };
+use crate::app::server::protocol::{Response, ResponseError, ResponseOK};
 use std::{
     path::PathBuf,
     time::{Duration, SystemTime},
@@ -136,7 +137,7 @@ impl Topic {
 
     /// Appends a message to the topic, creating a new segment and deleting old
     /// ones as needed.
-    pub async fn append(&mut self, payload: &[u8]) -> Result<(), error::PutError> {
+    pub async fn append(&mut self, payload: &[u8]) -> Response {
         let now = SystemTime::now();
         // Start a new segment when there is none yet, when the first message of
         // the current segment has expired, or when the current segment has grown
@@ -150,15 +151,15 @@ impl Topic {
             || self.segments.last().unwrap().size + payload.len() as u64
                 > self.metadata.segment_max_size as u64
         {
-            self.segments.push(
-                segment::create(&self.directory, self.next_offset, now)
-                    .await
-                    .map_err(error::PutError::Io)?,
-            );
+            let segment = segment::create(&self.directory, self.next_offset, now)
+                .await
+                .map_err(internal_io)?;
+            self.segments.push(segment);
         }
         let offset = self.next_offset;
         if offset == u32::MAX {
-            return Err(error::PutError::OffsetExhausted);
+            tracing::error!("topic offset space is exhausted");
+            return Err(ResponseError::Internal);
         }
         let current_segment = self.segments.last_mut().unwrap();
         // The message will be placed at the current end of the log.
@@ -167,14 +168,14 @@ impl Topic {
         current_segment
             .ensure_index_capacity(current_segment.entry_count + 1)
             .await
-            .map_err(error::PutError::Io)?;
+            .map_err(internal_io)?;
         // Messages are written back-to-back with no separators; the index entry
         // records where this one starts.
         current_segment
             .log_file
             .write_all(payload)
             .await
-            .map_err(error::PutError::Io)?;
+            .map_err(internal_io)?;
         // Record the start offset of this message in the index.
         current_segment.index.as_mut().unwrap()[current_segment.entry_count
             * segment::INDEX_ENTRY_SIZE
@@ -189,20 +190,20 @@ impl Topic {
             .log_file
             .sync_data()
             .await
-            .map_err(error::PutError::Io)?;
+            .map_err(internal_io)?;
         current_segment
             .index
             .as_ref()
             .unwrap()
             .flush()
-            .map_err(error::PutError::Io)?;
+            .map_err(internal_io)?;
         // Persist the new update time: seek past the creation time (first 8
         // bytes) and overwrite the update time field.
         current_segment
             .timestamps_file
             .seek(std::io::SeekFrom::Start(8))
             .await
-            .map_err(error::PutError::Io)?;
+            .map_err(internal_io)?;
         current_segment
             .timestamps_file
             .write_all(
@@ -212,14 +213,15 @@ impl Topic {
                     .to_be_bytes(),
             )
             .await
-            .map_err(error::PutError::Io)?;
+            .map_err(internal_io)?;
         current_segment
             .timestamps_file
             .sync_data()
             .await
-            .map_err(error::PutError::Io)?;
+            .map_err(internal_io)?;
         self.next_offset += 1;
-        self.delete_old().await.map_err(error::PutError::Io)
+        self.delete_old().await.map_err(internal_io)?;
+        Ok(ResponseOK::Put)
     }
 
     /// Deletes the oldest segments until none of the deletion conditions hold.
@@ -247,4 +249,11 @@ impl Topic {
         }
         Ok(())
     }
+}
+
+/// Logs an unexpected internal I/O error and collapses it to the opaque
+/// [`ResponseError::Internal`] so no internal detail leaks to the client.
+fn internal_io(error: std::io::Error) -> ResponseError {
+    tracing::error!(%error, "topic storage I/O failure");
+    ResponseError::Internal
 }

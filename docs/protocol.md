@@ -98,7 +98,21 @@ A response consists of:
 | :----- | ------------: | :------------ |
 | `u32`  |           `4` | body_size     |
 | `u8`   |           `1` | response_type |
+| `u8`   |           `1` | error         |
 | `[u8]` | `<body_size>` | body          |
+
+`error=0` means OK, other values of `error` mean error, they are:
+
+| value | name                 | description                                                                                                         |
+| :---- | :------------------- | :------------------------------------------------------------------------------------------------------------------ |
+| `0`   | `Ok`                 | The request succeeded                                                                                               |
+| `1`   | `WrongInput`         | The request is malformed or unsupported (unknown request type, invalid body size, etc.)                             |
+| `2`   | `Internal`           | An unexpected internal error occurred on the server; no detail is disclosed                                         |
+| `3`   | `InvalidTopicName`   | The topic name is empty, contains forbidden characters, or is too long                                              |
+| `4`   | `TopicNotFound`      | The referenced topic does not exist                                                                                 |
+| `5`   | `TopicAlreadyExists` | A topic with the given name already exists (e.g. on `CreateTopic`)                                                  |
+| `6`   | `DeadlineExceeded`   | The request was not read within the service timeout                                                                 |
+| `7`   | `NoValueAtOffset`    | The requested offset is beyond the last message of the topic (e.g. asking for the 9th element of a 5-element topic) |
 
 ### Response types
 
