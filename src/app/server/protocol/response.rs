@@ -36,6 +36,7 @@ pub enum ResponseError {
     TopicAlreadyExists = 5,
     DeadlineExceeded = 6,
     NoValueAtOffset = 7,
+    NotLeader = 8,
 }
 
 impl fmt::Display for ResponseError {
@@ -49,6 +50,7 @@ impl fmt::Display for ResponseError {
             Self::TopicAlreadyExists => "topic already exists",
             Self::DeadlineExceeded => "request deadline exceeded",
             Self::NoValueAtOffset => "no message at the requested offset",
+            Self::NotLeader => "this node is not the raft leader",
         };
         write!(formatter, "{description}")
     }
@@ -59,7 +61,7 @@ impl Error for ResponseError {}
 /// The payload a successful response carries. The request-agnostic error code
 /// is separate, so a response is either one of these payloads or a
 /// [`ResponseError`].
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResponseOK {
     Get(Vec<u8>),
     Put,

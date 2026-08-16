@@ -113,6 +113,7 @@ A response consists of:
 | `5`   | `TopicAlreadyExists` | A topic with the given name already exists (e.g. on `CreateTopic`)                                                  |
 | `6`   | `DeadlineExceeded`   | The request was not read within the service timeout                                                                 |
 | `7`   | `NoValueAtOffset`    | The requested offset is beyond the last message of the topic (e.g. asking for the 9th element of a 5-element topic) |
+| `8`   | `NotLeader`          | The node is not the raft leader; the client should retry the write against the current leader                       |
 
 ### Response types
 

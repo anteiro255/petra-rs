@@ -26,14 +26,15 @@ All the storage related variables have prefix `STORAGE_`, that is, `PETRA_STORAG
 
 ### Raft configuration
 
-All the storage related variables have prefix `RAFT_`, that is, `PETRA_RAFT_` overall
+All the raft related variables have prefix `RAFT_`, that is, `PETRA_RAFT_` overall
 
-| Env var(without prefixes) | Default                                            | Description                                                            |
-| ------------------------- | -------------------------------------------------- | ---------------------------------------------------------------------- |
-| `ENABLED`                 | `0`                                                |                                                                        |
-| `NODE_ID`                 | ——, mandatory to specify if `PETRA_RAFT_ENABLED=1` | directory in which all the databse will be stored                      |
-| `PEER_ADDRESSES`          | ——                                                 | other peers adresses of the raft cluster, separated with commas        |
-| `TOPIC_REPLICATIONS`      | `1`                                                | quantity of copies of the same topic in the cluster on different nodes |
+| Env var(without prefixes) | Default                                            | Description                                                                                                             |
+| ------------------------- | -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `ENABLED`                 | `0`                                                | whether raft replication is enabled (`0` or `1`)                                                                        |
+| `NODE_ID`                 | ——, mandatory to specify if `PETRA_RAFT_ENABLED=1` | unique id of this node in the raft cluster                                                                              |
+| `PEER_ADDRESSES`          | ——                                                 | addresses of all the nodes of the raft cluster (including this one), separated with commas                              |
+| `PEER_NODE_IDS`           | ——                                                 | node ids of all the nodes of the raft cluster (including this one), separated with commas, paired with `PEER_ADDRESSES` |
+| `TOPIC_REPLICATIONS`      | `1`                                                | quantity of copies of the same topic in the cluster on different nodes (reserved for future sharding)                   |
 
 ### Log configuration
 

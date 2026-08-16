@@ -43,7 +43,9 @@ impl Error for ConfigError {}
 
 impl AppConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
-        let raft = RaftConfig::from_env();
+        let server = ServerConfig::from_env();
+        let mut raft = RaftConfig::from_env();
+        raft.server_address = server.address;
         if raft.enabled && raft.node_id.is_none() {
             return Err(ConfigError::MissingValue("PETRA_RAFT_NODE_ID"));
         }
@@ -53,9 +55,15 @@ impl AppConfig {
                 value: "must be greater than zero".to_owned(),
             });
         }
+        if raft.enabled && raft.peer_addresses.len() != raft.peer_node_ids.len() {
+            return Err(ConfigError::InvalidValue {
+                variable: "PETRA_RAFT_PEER_ADDRESSES".to_owned(),
+                value: "must be paired with PETRA_RAFT_PEER_NODE_IDS".to_owned(),
+            });
+        }
 
         Ok(Self {
-            server: ServerConfig::from_env(),
+            server,
             storage: StorageConfig::from_env(),
             raft,
         })

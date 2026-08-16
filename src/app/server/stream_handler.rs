@@ -5,8 +5,8 @@ use tokio::{io::AsyncReadExt, net::TcpStream};
 
 use crate::app::{
     config::ServerConfig,
+    raft::Raft,
     server::protocol::{Request, Response, ResponseEncoder, ResponseType},
-    storage::Storage,
 };
 
 const REQUEST_HEADER_SIZE: usize = 5;
@@ -15,22 +15,17 @@ const LETTER_HEADER_SIZE: usize = 4;
 pub struct Handler {
     stream: TcpStream,
     addr: SocketAddr,
-    storage: Arc<Storage>,
+    raft: Arc<Raft>,
     config: ServerConfig,
     request_buffer: Vec<u8>,
 }
 
 impl Handler {
-    pub fn new(
-        stream: TcpStream,
-        addr: SocketAddr,
-        storage: Arc<Storage>,
-        config: ServerConfig,
-    ) -> Self {
+    pub fn new(stream: TcpStream, addr: SocketAddr, raft: Arc<Raft>, config: ServerConfig) -> Self {
         Self {
             stream,
             addr,
-            storage,
+            raft,
             config,
             request_buffer: Vec::new(),
         }
@@ -100,7 +95,10 @@ impl Handler {
             let request = Request::try_from(&self.request_buffer[request_offset..request_end])
                 .map_err(|error| invalid_data(error.to_string()))?;
             let response_type = request_type(&request);
-            let response: Response = self.storage.exec_req(&request).await;
+
+            // Execute the request
+            let response: Response = self.raft.exec(&request).await;
+
             encoder
                 .push(response, response_type)
                 .map_err(|error| invalid_data(error.to_string()))?;

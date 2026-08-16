@@ -4,19 +4,19 @@ use tokio::net::TcpListener;
 
 use crate::app::config::ServerConfig;
 
-use super::storage::Storage;
+use super::raft::Raft;
 
 pub mod protocol;
 pub mod stream_handler;
 
 pub struct Server {
     pub config: ServerConfig,
-    storage: Arc<Storage>,
+    raft: Arc<Raft>,
 }
 
 impl Server {
-    pub fn new(config: ServerConfig, storage: Arc<Storage>) -> Self {
-        Self { config, storage }
+    pub fn new(config: ServerConfig, raft: Arc<Raft>) -> Self {
+        Self { config, raft }
     }
 
     pub async fn run(&self) -> std::io::Result<()> {
@@ -28,7 +28,7 @@ impl Server {
             let handler = stream_handler::Handler::new(
                 stream,
                 addr,
-                Arc::clone(&self.storage),
+                Arc::clone(&self.raft),
                 self.config.clone(),
             );
             tokio::spawn(async move {
