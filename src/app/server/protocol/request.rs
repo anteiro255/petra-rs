@@ -14,6 +14,7 @@ pub enum RequestType {
     CreateTopic,
     GetTopicMeta,
     DeleteTopic,
+    GetTopics,
 }
 
 pub enum Request<'a> {
@@ -37,6 +38,8 @@ pub enum Request<'a> {
     DeleteTopic {
         topic_name: &'a str,
     },
+    /// List every topic name currently known to the broker.
+    GetTopics,
 }
 
 impl<'a> Request<'a> {
@@ -107,6 +110,15 @@ impl<'a> TryFrom<&'a [u8]> for Request<'a> {
             .map_err(|_| error::RequestParseError::UnknownRequestType(bytes[4]))?;
 
         let body = &bytes[REQUEST_HEADER_SIZE..];
+
+        // GetTopics has an empty body (no topic name field).
+        if request_type == RequestType::GetTopics {
+            if !body.is_empty() {
+                return Err(error::RequestParseError::InvalidBodySize);
+            }
+            return Ok(Self::GetTopics);
+        }
+
         let topic_size = read_u32(body, 0)? as usize;
         let topic_start: usize = 4;
         let topic_end = topic_start
@@ -184,6 +196,13 @@ impl<'a> TryFrom<&Request<'a>> for Vec<u8> {
     type Error = error::RequestEncodeError;
 
     fn try_from(request: &Request<'a>) -> Result<Self, Self::Error> {
+        if matches!(request, Request::GetTopics) {
+            let mut bytes = Vec::with_capacity(REQUEST_HEADER_SIZE);
+            bytes.extend_from_slice(&0u32.to_be_bytes());
+            bytes.push(RequestType::GetTopics.into());
+            return Ok(bytes);
+        }
+
         let (request_type, topic_name, trailing_size) = match request {
             Request::Get { topic_name, .. } => (RequestType::Get, *topic_name, 4usize),
             Request::Put {
@@ -197,6 +216,7 @@ impl<'a> TryFrom<&Request<'a>> for Vec<u8> {
                 (RequestType::GetTopicMeta, *topic_name, 0usize)
             }
             Request::DeleteTopic { topic_name } => (RequestType::DeleteTopic, *topic_name, 0usize),
+            Request::GetTopics => unreachable!("handled above"),
         };
         let topic_size = u32::try_from(topic_name.len())
             .map_err(|_| error::RequestEncodeError::FieldTooLarge("topic name"))?;
@@ -231,7 +251,7 @@ impl<'a> TryFrom<&Request<'a>> for Vec<u8> {
                 bytes.extend_from_slice(&max_size.to_be_bytes());
                 bytes.extend_from_slice(&retention_message_time.to_be_bytes());
             }
-            Request::GetTopicMeta { .. } | Request::DeleteTopic { .. } => {}
+            Request::GetTopicMeta { .. } | Request::DeleteTopic { .. } | Request::GetTopics => {}
         }
 
         Ok(bytes)

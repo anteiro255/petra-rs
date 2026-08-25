@@ -91,6 +91,7 @@ impl Storage {
             }
             protocol::Request::GetTopicMeta { topic_name } => self.get_topic_meta(topic_name).await,
             protocol::Request::DeleteTopic { topic_name } => self.delete_topic(topic_name).await,
+            protocol::Request::GetTopics => self.get_topics().await,
         }
     }
 
@@ -264,6 +265,15 @@ impl Storage {
             .await
             .map_err(|error| log_internal_error(error, "removing topic metadata file"))?;
         Ok(ResponseOK::DeleteTopic)
+    }
+
+
+    /// Returns the names of every topic currently loaded in memory (sorted).
+    pub async fn get_topics(&self) -> Response {
+        let topics = self.topics.read().await;
+        let mut names: Vec<String> = topics.keys().cloned().collect();
+        names.sort();
+        Ok(ResponseOK::GetTopics(names))
     }
 
     /// Persists the given topic metadata to its file under `metadata/`.
