@@ -122,6 +122,7 @@ fn request_type(request: &Request<'_>) -> ResponseType {
         Request::CreateTopic { .. } => ResponseType::CreateTopic,
         Request::GetTopicMeta { .. } => ResponseType::GetTopicMeta,
         Request::DeleteTopic { .. } => ResponseType::DeleteTopic,
+        Request::GetTopics => ResponseType::GetTopics,
     }
 }
 

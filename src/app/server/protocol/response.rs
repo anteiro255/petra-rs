@@ -17,6 +17,7 @@ pub enum ResponseType {
     GetTopicMeta,
     DeleteTopic,
     Ping,
+    GetTopics,
 }
 
 /// The errors a server sends to a client that can occur regardless of the
@@ -66,6 +67,8 @@ pub enum ResponseOK {
     CreateTopic,
     GetTopicMeta(TopicMetadata),
     DeleteTopic,
+    /// Ordered list of topic names known to the broker.
+    GetTopics(Vec<String>),
 }
 
 /// The result of executing a request: the successful response payload on
@@ -136,6 +139,28 @@ impl ResponseEncoder {
                     .extend_from_slice(&meta.retention_message_time.to_be_bytes());
             }
             Ok(ResponseOK::DeleteTopic) => self.write_empty(ResponseType::DeleteTopic),
+            Ok(ResponseOK::GetTopics(names)) => {
+                // body: [u32 count] repeated [u32 name_len][name bytes]
+                let mut body_size: u32 = 4;
+                for name in &names {
+                    let name_len = u32::try_from(name.len())
+                        .map_err(|_| ResponseWriteError::FieldTooLarge("topic name"))?;
+                    body_size = body_size
+                        .checked_add(4)
+                        .and_then(|s| s.checked_add(name_len))
+                        .ok_or(ResponseWriteError::FieldTooLarge("response body"))?;
+                }
+                self.write_header(ResponseType::GetTopics, ResponseError::Ok.into(), body_size);
+                let count = u32::try_from(names.len())
+                    .map_err(|_| ResponseWriteError::FieldTooLarge("topic count"))?;
+                self.buffer.extend_from_slice(&count.to_be_bytes());
+                for name in &names {
+                    let name_len = u32::try_from(name.len())
+                        .map_err(|_| ResponseWriteError::FieldTooLarge("topic name"))?;
+                    self.buffer.extend_from_slice(&name_len.to_be_bytes());
+                    self.buffer.extend_from_slice(name.as_bytes());
+                }
+            }
             Err(error) => self.write_error(response_type, error),
         }
         Ok(())
